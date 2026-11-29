@@ -20,6 +20,7 @@ from spool.faults import (
     End,
     Watch,
     arm,
+    busy,
     check_stream,
     close_stream,
     fault_for,
@@ -103,6 +104,7 @@ class _Capture:
         self._accepted_at = 0.0  # when audio was last accepted
         self._first_audio_at: float | None = None
         self._unsynced = False  # a sync failed, so durability cannot be promised
+        self._sync_failure: str | None = None  # why a fault could not be recovered
 
     @property
     def _seconds(self) -> float:
@@ -135,7 +137,7 @@ class _Capture:
             # Opened first: a busy player is refused before any mixer call.
             self._stream = self._deps.player.open(identity)
         except PlayerBusy as error:
-            return self._fault(error)  # refused, not waited for
+            return self._stop() or busy(error)  # refused, not waited for
         except (SourceError, OSError) as error:
             return self._stop() or open_failed(error)
         gain = self._record.gain_db
@@ -197,8 +199,10 @@ class _Capture:
         try:
             self._close_segment()
         except OSError as error:
-            # No resuming on a disk that fails. Finishing tries again and reports.
+            # No resuming on a disk that fails, and a later sync that works does
+            # not prove the audio is on it. Finishing tries again and reports.
             logger.warning("the segment could not be closed: %s", error)
+            self._sync_failure = f"the segment could not be synced to disk: {error}"
             return replace(fault, recoverable=False)
         checks = self._end_checks()
         self._drop_stream()
@@ -254,6 +258,8 @@ class _Capture:
         self._frames += len(frames)
         if chunk:
             self._time_audio(len(frames), read_at)
+        elif self._dropout is not None:
+            self._dropout = self._dropout.empty(read_at)
         for notice in self._monitor.feed(frames):
             self._note(notice)
         if self._first_audio_at is None and self._monitor.has_first_audio:
@@ -350,7 +356,7 @@ class _Capture:
             return None
         return stalled(self._limits.stall_s)
 
-    def _end_checks(self, stopped_at: float | None = None) -> tuple[Notice, ...]:
+    def _end_checks(self, stopped: bool = False) -> tuple[Notice, ...]:
         """The checks due at a segment's end, made once for each segment."""
         dropout, self._dropout = self._dropout, None
         if dropout is None:  # no segment is open
@@ -363,7 +369,7 @@ class _Capture:
             self._limits,
             self._seconds,
         )
-        return (*found, *dropout.ended(self._limits, self._seconds, stopped_at))
+        return (*found, *dropout.ended(self._limits, self._seconds, stopped))
 
     def _note(self, notice: Notice) -> None:
         self._record = add_notice(self._record, notice)
@@ -391,22 +397,19 @@ class _Capture:
 
     def _finalise(self, end: End) -> TakeRecord:
         """Close the audio, then save how the take ended."""
-        # Read first: closing the segment takes time in which nothing is read.
-        stopped_at = self._deps.now() if end.reason in STOP_ENDS else None
-        failure = None
+        unfinished = None
         try:
             self._close_segment()
         except OSError as error:
-            failure = f"the audio could not be finished on disk: {error}"
-        notices = list(self._end_checks(stopped_at))
+            unfinished = f"the audio could not be finished on disk: {error}"
+        notices = list(self._end_checks(end.reason in STOP_ENDS))
         if end.kind is not None:
             notices.append(Notice(end.kind, self._seconds, end.message))
-        if failure is None:
-            record = self._finished(end.reason)
-        else:
-            # Left as "recording", so that the next start recovers it.
-            notices.append(Notice("interrupted", self._seconds, failure))
-            record = self._record
+        if failure := self._sync_failure or unfinished:
+            message = f"{failure}; recording has ended"
+            notices.append(Notice("interrupted", self._seconds, message))
+        # Left as "recording" if unfinished, so that the next start recovers it.
+        record = self._record if unfinished else self._finished(end.reason)
         for notice in notices:
             record = add_notice(record, notice)
         try:

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 READ_TIMEOUT_S = 0.25
 DRAIN_LIMIT_S = 1.0  # waiting audio is discarded within this, or arming fails
 POLL_S = 1.0  # how often an absent player is looked for
+# How long a shortfall must go on, in time and in audio, before it means loss.
+DROPOUT_CONFIRM_S = 1.0
 
 # How each kind of stream loss but a stall is described.
 LOSSES = {
@@ -53,6 +55,12 @@ def fault_for(error: Exception) -> End:
         return End("stall", "no_frames", message, recoverable=True)
     message = f"the player's audio stream {LOSSES[error.kind]}: {error}"
     return End("disconnect", "disconnected", message, recoverable=True)
+
+
+def busy(error: Exception) -> End:
+    """The refusal of a player that another program holds; it is not waited for."""
+    message = f"the player is in use by another program: {error}"
+    return End("error", "interrupted", message)
 
 
 def open_failed(error: Exception) -> End:
@@ -292,44 +300,69 @@ class Dropout:
 
     Time runs from the first accepted bytes. ``frames`` are those accepted after
     them.
+
+    A shortfall may only be late audio that is still waiting to be read, so it
+    means loss once capture has caught up: it goes on over later reads that take
+    as long as their audio, or reads come back empty and capture is then stopped.
+    Waiting audio is read much faster than that, and ends the shortfall.
     """
 
     started_at: float
     latest_at: float
     frames: int = 0
     reported: bool = False
+    short_from_s: float | None = None  # take time at which a shortfall first showed
+    held_s: float = 0.0  # how long it has gone on since, in both time and audio
+    empty_at: float | None = None  # the last empty read since the latest audio
 
-    def _shortfall(self, limits: Limits) -> float | None:
-        """The seconds of audio missing, if more than is tolerated."""
-        elapsed = self.latest_at - self.started_at
+    def _shortfall(self, until: float, limits: Limits) -> float | None:
+        """The seconds of audio missing at ``until``, if more than is tolerated."""
+        elapsed = until - self.started_at
         missing = elapsed - self.frames / RATE
         drift = elapsed * limits.dropout_tolerance_ppm / 1e6
         return missing if missing > limits.dropout_jitter_s + drift else None
 
     def _report(
-        self, limits: Limits, at_s: float
+        self, until: float, limits: Limits, at_s: float
     ) -> tuple["Dropout", tuple[Notice, ...]]:
-        missing = self._shortfall(limits)
+        missing = self._shortfall(until, limits)
         if self.reported or missing is None:
             return self, ()
         message = f"about {missing:.1f} s of audio is missing; it may have been lost"
-        return replace(self, reported=True), (Notice("dropout", at_s, message),)
+        first_s = at_s if self.short_from_s is None else self.short_from_s
+        return replace(self, reported=True), (Notice("dropout", first_s, message),)
 
     def accept(
         self, now: float, frames: int, limits: Limits, at_s: float
     ) -> tuple["Dropout", tuple[Notice, ...]]:
         """The state after more audio, and the notice if loss now shows."""
-        seen = replace(self, latest_at=now, frames=self.frames + frames)
-        return seen._report(limits, at_s)
+        total = self.frames + frames
+        seen = replace(self, latest_at=now, frames=total, empty_at=None)
+        if seen._shortfall(now, limits) is None:
+            return replace(seen, short_from_s=None, held_s=0.0), ()
+        if self.short_from_s is None:
+            # This may be the first of the late audio: later reads will tell.
+            return replace(seen, short_from_s=at_s), ()
+        # Neither a slow pass nor a quick run of waiting audio counts for much.
+        held_s = self.held_s + min(now - self.latest_at, frames / RATE)
+        seen = replace(seen, held_s=held_s)
+        if held_s < DROPOUT_CONFIRM_S:
+            return seen, ()
+        return seen._report(now, limits, at_s)
 
-    def ended(
-        self, limits: Limits, at_s: float, stopped_at: float | None = None
-    ) -> tuple[Notice, ...]:
+    def empty(self, now: float) -> "Dropout":
+        """The state after a read that found no audio waiting."""
+        return replace(self, empty_at=now)
+
+    def ended(self, limits: Limits, at_s: float, stopped: bool) -> tuple[Notice, ...]:
         """The notice due at the segment's end, if loss was not reported before.
 
-        ``stopped_at`` is when a stop or a time limit ended capture. Without it
-        a fault did, and the time since the latest audio is part of that fault,
-        which has its own alert.
+        ``stopped`` says that a stop or a time limit ended capture, not a fault;
+        the empty reads of a fault are part of it, and it has its own alert. A
+        shortfall that no later read has borne out is not judged.
         """
-        until = self.latest_at if stopped_at is None else stopped_at
-        return replace(self, latest_at=until)._report(limits, at_s)[1]
+        if stopped and self.empty_at is not None:
+            return self._report(self.empty_at, limits, at_s)[1]
+        if self.held_s > 0:
+            return self._report(self.latest_at, limits, at_s)[1]
+        return ()

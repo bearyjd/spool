@@ -316,6 +316,8 @@ def test_busy_on_open_touches_no_mixer(tmp_path):
     assert (record.status, record.stop_reason) == ("interrupted", "error")
     assert mixer.calls == [] and record.segments == ()
     assert kinds(notices) == ["interrupted"] and "held" in notices[0].message
+    assert "in use by another program" in notices[0].message
+    assert "failed" not in notices[0].message
     assert_saved(take_dir, record)
 
 

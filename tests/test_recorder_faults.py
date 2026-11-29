@@ -613,7 +613,34 @@ def test_a_segment_that_cannot_be_closed_on_a_fault_is_not_resumed(tmp_path):
     )
     assert (record.status, record.stop_reason) == ("recording", None)
     assert kinds(notices) == ["disconnected", "interrupted"]
+    assert "could not be synced" in notices[1].message
+    assert "recording has ended" in notices[1].message
     assert log.count(("open",)) == 1 and load_take(take_dir) == record
+
+
+def test_a_sync_that_fails_once_on_a_fault_still_ends_the_take(tmp_path):
+    # A sync that works the second time does not prove the data is on disk.
+    clock, log, failed = FakeClock(), [], []
+    player = FakePlayer([Audio(FIRST), Lost(), Audio(SECOND)], clock, log=log)
+
+    def fsync(descriptor):
+        found = os.fstat(descriptor)
+        holds_audio = stat.S_ISREG(found.st_mode) and found.st_size > HEADER_BYTES
+        if holds_audio and not failed:
+            failed.append(True)
+            raise OSError(errno.EIO, "sync failed")
+        os.fsync(descriptor)
+
+    record, notices, take_dir = run(
+        tmp_path, [], clock=clock, player=player, fsync=fsync
+    )
+    assert (record.status, record.stop_reason) == ("interrupted", "disconnect")
+    assert kinds(notices) == ["disconnected", "interrupted"]
+    assert "could not be synced" in notices[1].message
+    assert "sync failed" in notices[1].message
+    assert "recording has ended" in notices[1].message
+    assert log.count(("open",)) == 1 and load_take(take_dir) == record
+    assert segment_audio(take_dir, 1) == FIRST
 
 
 def test_silence_in_a_resumed_segment_is_still_monitored(tmp_path):

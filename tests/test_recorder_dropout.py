@@ -1,0 +1,98 @@
+"""Lost audio: late audio must not alert, and real loss must.
+
+A slow pass is time spent outside ``read``; the audio captured meanwhile then
+arrives at once (``Late``). Time in which reads come back empty is a ``Stall``.
+"""
+
+import pytest
+from fakes import Audio, FakeClock, Late, Lost, Stall, harness, tone
+
+from spool.limits import RATE, Limits
+
+HALF = tone(-12, 0.5)
+
+
+def kinds(notices):
+    return [notice.kind for notice in notices]
+
+
+def slow_passes(clock, delays):
+    """A ``show`` that holds the loop up once for each audio time in ``delays``."""
+    waiting = dict(delays)
+
+    def show(seconds, peak):
+        clock.advance(waiting.pop(seconds, 0.0))
+
+    return show
+
+
+@pytest.mark.parametrize("delay", [2.5, 8.0])
+def test_audio_delayed_beyond_the_jitter_is_not_a_dropout(tmp_path, delay):
+    script = [Audio(HALF), Stall(delay), Late(tone(-12, delay)), Audio(tone(-12, 2.0))]
+    record, notices, _ = harness(tmp_path, script, limits=Limits())
+    assert notices == [] and record.flags == ()
+    assert record.segments[0].frames == round((2.5 + delay) * RATE)
+
+
+def test_a_slow_pass_during_the_catching_up_is_not_a_dropout(tmp_path):
+    clock = FakeClock()
+    script = [Audio(HALF), Late(tone(-12, 4.0)), Audio(HALF)]
+    # The second delay falls after the first late read, with most still waiting.
+    show = slow_passes(clock, {0.5: 4.0, 0.75: 1.5})
+    record, notices, _ = harness(
+        tmp_path, script, clock=clock, show=show, limits=Limits()
+    )
+    assert notices == [] and record.flags == ()
+
+
+@pytest.mark.parametrize(
+    "backlog",
+    [[], [Late(tone(-12, 0.25))], [Late(tone(-12, 0.25)), Lost()]],
+    ids=["stop at once", "stop while catching up", "fault while catching up"],
+)
+def test_an_end_right_after_a_slow_pass_is_not_a_dropout(tmp_path, backlog):
+    clock = FakeClock()
+    show = slow_passes(clock, {0.5: 2.8})
+    limits = Limits(reconnect_s=2.0)
+    record, notices, _ = harness(
+        tmp_path, [Audio(HALF), *backlog], clock=clock, show=show, limits=limits
+    )
+    assert "dropout" not in kinds(notices) and "possible_dropout" not in record.flags
+
+
+def test_a_stop_as_delayed_audio_starts_to_arrive_is_not_a_dropout(tmp_path):
+    # The empty reads came before the audio, so they say nothing about the rest.
+    script = [Audio(HALF), Stall(2.5), Late(tone(-12, 0.25))]
+    record, notices, _ = harness(tmp_path, script, limits=Limits())
+    assert notices == [] and record.flags == ()
+
+
+def test_late_audio_does_not_use_up_the_notice_for_a_later_loss(tmp_path):
+    late = [Audio(HALF), Stall(2.5), Late(tone(-12, 2.5)), Audio(tone(-12, 1.0))]
+    script = [*late, Stall(3.0), Audio(tone(-12, 2.0))]
+    record, notices, _ = harness(tmp_path, script, limits=Limits())
+    assert kinds(notices) == ["dropout"] and record.flags == ("possible_dropout",)
+    assert notices[0].at_s == 4.25  # with the first audio after the real loss
+    assert "3.0 s" in notices[0].message
+
+
+def test_a_loss_is_reported_while_capture_goes_on(tmp_path):
+    clock, at = FakeClock(), []
+    script = [Audio(HALF), Stall(3.0), Audio(tone(-12, 4.0))]
+    harness(
+        tmp_path,
+        script,
+        clock=clock,
+        notify=lambda notice: at.append(clock()),
+        limits=Limits(),
+    )
+    # One second after the audio came back at 3.75 s, not at the end of capture.
+    assert at == [pytest.approx(4.75)]
+
+
+@pytest.mark.parametrize("fault", [[], [Lost()]], ids=["stop", "fault"])
+def test_a_loss_shortly_before_the_end_is_reported(tmp_path, fault):
+    script = [Audio(HALF), Stall(3.0), Audio(HALF), *fault]
+    record, notices, _ = harness(tmp_path, script, limits=Limits(reconnect_s=2.0))
+    assert kinds(notices).count("dropout") == 1
+    assert "possible_dropout" in record.flags
