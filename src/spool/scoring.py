@@ -32,6 +32,15 @@ TIMING_PENALTY = 0.15
 
 @dataclass(frozen=True)
 class Timing:
+    fit: float | None  # best over all references; None with nothing to measure from
+    points: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class _Distance:
+    """The time from one reference to a gap, judged against whole sides."""
+
     fit: float  # 1 inside the expected window, 0 well away from it
     reason: str
 
@@ -79,24 +88,73 @@ def balance_change(before: Sequence[Block], after: Sequence[Block]) -> float | N
     return abs(second - first)
 
 
-def timing_evidence(elapsed: float, tape_minutes: float) -> Timing:
-    """Compare time since the first programme with whole numbers of sides."""
-    side = tape_minutes * 60 / 2
+def _judge(seconds: float, reference: str, expected: str, side: float) -> _Distance:
+    """Compare a distance with whole numbers of sides."""
 
-    def distance(multiple: int) -> float:
+    def outside(multiple: int) -> float:
         low, high = (multiple * side * factor for factor in SIDE_STRETCH)
-        return max(low - elapsed, elapsed - high, 0.0)
+        return max(low - seconds, seconds - high, 0.0)
 
-    multiple = min(range(1, MAX_SIDE_MULTIPLE + 1), key=distance)
-    fit = max(0.0, 1.0 - distance(multiple) / (side * TIMING_FALLOFF))
-    expected = multiple * side
+    multiple = min(range(1, MAX_SIDE_MULTIPLE + 1), key=outside)
+    fit = max(0.0, 1.0 - outside(multiple) / (side * TIMING_FALLOFF))
+    length = multiple * side
     verdict = "fits" if fit == 1 else "is near" if fit > 0 else "is far from"
     reason = (
-        f"{format_time(elapsed)} after programme start {verdict} the expected side "
-        f"end {multiple} x {format_time(side)} "
-        f"({(elapsed - expected) / expected:+.1%})"
+        f"{format_time(seconds)} {reference} {verdict} the expected side "
+        f"{expected} {multiple} x {format_time(side)} "
+        f"({(seconds - length) / length:+.1%})"
     )
-    return Timing(fit, reason)
+    return _Distance(fit, reason)
+
+
+def _distances(
+    gap_start: float,
+    programme_start: float | None,
+    other_starts: Sequence[float],
+    side: float,
+) -> tuple[_Distance, ...]:
+    """Every usable reference, the preferred one first when two fit equally."""
+    from_programme: tuple[_Distance, ...] = ()
+    if programme_start is not None and programme_start < gap_start:
+        elapsed = gap_start - programme_start
+        from_programme = (_judge(elapsed, "after programme start", "end", side),)
+    from_gaps = tuple(
+        _judge(
+            abs(gap_start - other),
+            f"{'after' if other < gap_start else 'before'} the gap at "
+            f"{format_time(other)}",
+            "spacing",
+            side,
+        )
+        for other in sorted(other_starts)
+    )
+    return (*from_programme, *from_gaps)
+
+
+def timing_evidence(
+    gap_start: float,
+    programme_start: float | None,
+    other_starts: Sequence[float],
+    tape_minutes: float,
+) -> Timing:
+    """Compare a gap's distances to its references with whole numbers of sides.
+
+    The capture may start anywhere on the tape, so the other gaps count as much
+    as the programme start. With no other gap to compare spacing with, timing
+    can add points but never takes any away. All times are seconds.
+    """
+    distances = _distances(
+        gap_start, programme_start, other_starts, tape_minutes * 60 / 2
+    )
+    # max keeps the first of equal fits.
+    best = max(distances, key=lambda distance: distance.fit, default=None)
+    lone = "no other switch to compare with"
+    if best is None:  # every other gap is a reference, so there is none
+        return Timing(None, 0.0, f"{lone}: no programme start before this gap")
+    points = best.fit * (TIMING_BONUS + TIMING_PENALTY) - TIMING_PENALTY
+    if other_starts or points > 0:
+        return Timing(best.fit, points, best.reason)
+    return Timing(best.fit, 0.0, f"{lone}: {best.reason}")
 
 
 def validate_tape_minutes(tape_minutes: float | None) -> None:
@@ -147,10 +205,7 @@ def _balance_parts(evidence: Evidence) -> list[tuple[float, str]]:
 
 def _timing_parts(evidence: Evidence) -> list[tuple[float, str]]:
     timing = evidence.timing
-    if timing is None:
-        return []
-    points = timing.fit * (TIMING_BONUS + TIMING_PENALTY) - TIMING_PENALTY
-    return [(points, timing.reason)]
+    return [] if timing is None else [(timing.points, timing.reason)]
 
 
 def score(evidence: Evidence) -> tuple[float, tuple[str, ...]]:

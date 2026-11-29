@@ -73,8 +73,11 @@ def test_each_reason_shows_its_signed_points(switch, minutes):
     assert candidate.reasons[0].startswith("+0.30 ")
 
 
-def test_a_penalty_shows_a_minus_sign(switch):
-    candidate = propose(switch, tape_minutes=60)[0]
+def test_a_penalty_shows_a_minus_sign():
+    # Two switches 68 s apart: neither fits a 30 minute side.
+    envelope = blocks(programme(60), quiet(8), programme(60), quiet(8), programme(60))
+
+    candidate = propose(envelope, tape_minutes=60)[0]
 
     assert any(reason.startswith("-0.15 ") for reason in candidate.reasons)
 

@@ -18,6 +18,7 @@ from spool.scoring import (
     BALANCE_CONTEXT_SECONDS,
     TAPE_MINUTES_RANGE,
     Evidence,
+    Timing,
     balance_change,
     count_transients,
     format_time,
@@ -65,19 +66,27 @@ class Analysis:
     """Everything found in one capture. Times are seconds from its start."""
 
     analysed_seconds: float
-    programme_start: float | None  # side timing is counted from here
+    programme_start: float | None  # one of the references for side timing
     warnings: tuple[str, ...]
     candidates: tuple[Candidate, ...]
 
 
-def _evidence(
-    timeline: Timeline, gap: Span, anchor: int | None, tape_minutes: float | None
-) -> Evidence:
+def _timing(
+    gap: Span, gaps: Sequence[Span], anchor: int | None, tape_minutes: float | None
+) -> Timing | None:
+    if tape_minutes is None:
+        return None
+    return timing_evidence(
+        gap.start * BLOCK_SECONDS,
+        None if anchor is None else anchor * BLOCK_SECONDS,
+        tuple(other.start * BLOCK_SECONDS for other in gaps if other != gap),
+        tape_minutes,
+    )
+
+
+def _evidence(timeline: Timeline, gap: Span, timing: Timing | None) -> Evidence:
     context = count_blocks(BALANCE_CONTEXT_SECONDS)
     loud = timeline.loud[gap.start : gap.end]
-    timing = None
-    if tape_minutes is not None and anchor is not None and anchor < gap.start:
-        timing = timing_evidence((gap.start - anchor) * BLOCK_SECONDS, tape_minutes)
     return Evidence(
         duration=len(gap) * BLOCK_SECONDS,
         transient_count=count_transients(timeline.blocks[gap.start : gap.end], loud),
@@ -97,6 +106,7 @@ def _candidate(gap: Span, evidence: Evidence) -> Candidate:
     start, end = gap.start * BLOCK_SECONDS, gap.end * BLOCK_SECONDS
     confidence, reasons = score(evidence)
     change = evidence.balance_change_db
+    fit = None if evidence.timing is None else evidence.timing.fit
     return Candidate(
         gap_start=start,
         gap_end=end,
@@ -106,7 +116,7 @@ def _candidate(gap: Span, evidence: Evidence) -> Candidate:
         duration=evidence.duration,
         transient_count=evidence.transient_count,
         balance_change_db=None if change is None else round(change, 1),
-        timing_fit=None if evidence.timing is None else round(evidence.timing.fit, 3),
+        timing_fit=None if fit is None else round(fit, 3),
         score=confidence,
         reasons=reasons,
     )
@@ -117,9 +127,12 @@ def _analyse_blocks(
 ) -> Analysis:
     timeline = build_timeline(blocks)
     anchor = programme_start(timeline)
+    gaps = find_gaps(timeline)
     candidates = (
-        _candidate(gap, _evidence(timeline, gap, anchor, tape_minutes))
-        for gap in find_gaps(timeline)
+        _candidate(
+            gap, _evidence(timeline, gap, _timing(gap, gaps, anchor, tape_minutes))
+        )
+        for gap in gaps
     )
     return Analysis(
         analysed_seconds=len(blocks) * BLOCK_SECONDS,
@@ -198,13 +211,18 @@ def _describe(rank: int, candidate: Candidate) -> str:
     return "\n".join(lines)
 
 
-def _report(analysis: Analysis, as_json: bool) -> str:
+def _report(analysis: Analysis, as_json: bool, timed: bool) -> str:
     if as_json:
         return json.dumps(asdict(analysis), indent=2)
     anchor = analysis.programme_start
+    basis = (
+        "Timing uses the spacing between switches and the time since"
+        if timed
+        else "Timing is counted from"
+    )
     header = [
         f"Analysed {format_time(analysis.analysed_seconds)} of audio.",
-        "Timing is counted from the first sustained programme: "
+        f"{basis} the first sustained programme: "
         + ("none found" if anchor is None else format_time(anchor)),
     ]
     proposals = [
@@ -254,7 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return ERROR_EXIT
     for warning in analysis.warnings:
         print(f"warning: {warning}", file=sys.stderr)
-    print(_report(analysis, options.json))
+    print(_report(analysis, options.json, options.tape_minutes is not None))
     return 0
 
 

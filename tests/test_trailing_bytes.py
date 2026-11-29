@@ -6,7 +6,7 @@ import pytest
 from synth import programme, quiet, write_wav
 from test_wav_header import BYTES_PER_SECOND, append, chunk, claim_data_size, report
 
-from spool.sides import main
+from spool.sides import analyse, main
 from spool.wav import StaleHeader, find_header_problem, find_stale_header
 
 MARK = "+0.00 depends on bytes after the claimed audio, which may not be audio"
@@ -144,6 +144,25 @@ def test_a_candidate_the_unclaimed_audio_changes_is_marked(tmp_path, capsys):
     (candidate,) = report(capsys, path)["candidates"]
 
     assert candidate["depends_on_unclaimed_bytes"] is True
+
+
+@pytest.mark.parametrize(("tape_minutes", "marked"), [(4, True), (None, False)])
+def test_a_partner_gap_in_the_unclaimed_bytes_marks_the_candidate_it_supports(
+    tmp_path, tape_minutes, marked
+):
+    # Gaps at 20 and 144 s are one 2 minute side apart; neither fits the start.
+    segments = [programme(20), quiet(8), programme(116), quiet(8), programme(20)]
+    path = write_wav(tmp_path / "a.wav", segments)
+    claim_data_size(path, 100 * BYTES_PER_SECOND)  # past all the first gap needs
+
+    found = {c.gap_start: c for c in analyse(path, tape_minutes).candidates}
+
+    assert found[144].depends_on_unclaimed_bytes is True
+    assert found[20].depends_on_unclaimed_bytes is marked
+    assert (MARK in found[20].reasons) is marked
+    if marked:
+        assert found[20].timing_fit == 1.0
+        assert "before the gap at 0:02:24.00" in found[20].reasons[-2]
 
 
 @pytest.mark.parametrize("claimed_seconds", [90, 0xFFFFFFFF / BYTES_PER_SECOND])
