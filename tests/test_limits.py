@@ -43,6 +43,8 @@ def test_defaults():
         "clip_rearm_s": 30.0,
         "click_s": 0.75,
         "gain_tolerance_db": 1.0,
+        "dropout_tolerance_ppm": 500.0,
+        "dropout_jitter_s": 2.0,
     }
 
 

@@ -32,6 +32,7 @@ HEADER_BYTES = 44
 OTHER = replace(PLAYER, serial="SN0002")
 REPLUGGED = replace(PLAYER, instance="1/9")
 QUICK = Limits(startup_s=100.0, first_audio_s=0.5)
+GIVE_UP = Limits(reconnect_s=5.0, stall_s=2.0)  # a short wait for a lost player
 REPEAT = RepeatParams(
     step_s=0.05, probe_s=1.0, search_s=2.0, earliest_s=2.0, every_s=0.25,
     threshold=0.9, confirmations=2, offset_tolerance_s=0.1,
@@ -242,13 +243,23 @@ def test_stop_wins_over_stream_loss(tmp_path):
     assert notices == []
 
 
-@pytest.mark.parametrize("kind", ["disconnect", "stall", "restart", "error"])
-def test_stream_loss_interrupts_and_keeps_audio(tmp_path, kind):
+@pytest.mark.parametrize(
+    "kind,reason,notice",
+    [
+        ("disconnect", "disconnect", "disconnected"),
+        ("stall", "stall", "no_frames"),
+        ("restart", "disconnect", "disconnected"),
+        ("error", "disconnect", "disconnected"),
+    ],
+)
+def test_stream_loss_interrupts_and_keeps_audio(tmp_path, kind, reason, notice):
     audio = tone(-12, 0.5)
-    script = [Audio(audio), Lost(kind), Audio(audio)]
-    record, notices, take_dir = harness(tmp_path, script)
-    assert (record.status, record.stop_reason) == ("interrupted", "disconnect")
-    assert kinds(notices) == ["disconnected"]
+    script = [Audio(audio), Lost(kind), Stall(100.0)]  # the player records no more
+    record, notices, take_dir = harness(
+        tmp_path, script, limits=GIVE_UP, stop_requested=lambda: None
+    )
+    assert (record.status, record.stop_reason) == ("interrupted", reason)
+    assert kinds(notices) == [notice, "interrupted"]
     assert "possibly_truncated" in record.flags
     assert recorded(take_dir) == audio
 
@@ -284,6 +295,7 @@ def test_stream_is_opened_and_gain_verified_before_any_read(tmp_path):
         ("get_db", PLAYER),
         ("read", 0),  # nothing was waiting
         ("read", 0.25),
+        ("get_db", PLAYER),  # checked again at the segment's end
     ]
 
 
@@ -321,18 +333,21 @@ def test_another_player_is_refused_before_the_mixer(tmp_path):
         tmp_path, [], clock=clock, player=player, mixer=mixer
     )
     assert (record.status, record.stop_reason) == ("interrupted", "moved")
-    assert mixer.calls == [] and kinds(notices) == ["moved"]
+    assert mixer.calls == [] and kinds(notices) == ["moved", "interrupted"]
     assert not (take_dir / "seg-001.wav").exists()
-    assert player.streams[0].closed
+    [stream] = player.streams  # and it is not opened while waiting
+    assert stream.closed
 
 
 @pytest.mark.parametrize("target", [OTHER, REPLUGGED, None])
 def test_moved_audio_never_reaches_the_master(tmp_path, target):
     audio, foreign = tone(-12, 0.5), tone(-6, 0.25, hz=1000)
-    script = [Audio(audio), Moved(target, foreign), Audio(audio)]
-    record, notices, take_dir = harness(tmp_path, script)
+    script = [Audio(audio), Moved(target, foreign), Stall(100.0)]
+    record, notices, take_dir = harness(
+        tmp_path, script, limits=GIVE_UP, stop_requested=lambda: None
+    )
     assert (record.status, record.stop_reason) == ("interrupted", "moved")
-    assert kinds(notices) == ["moved"] and recorded(take_dir) == audio
+    assert kinds(notices) == ["moved", "interrupted"] and recorded(take_dir) == audio
 
 
 @pytest.mark.parametrize("offset", [1.5, -1.5, math.nan])

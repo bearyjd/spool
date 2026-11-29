@@ -134,6 +134,10 @@ out; audio frames not arriving (not just a file that grows); a run of exact
 zeroes; disk running out; player disconnected; long silence; a likely repeat.
 Warnings are saved with the take and shown by `status`.
 
+If a segment holds noticeably less audio than the time it spans, allowing for
+delay and clock drift, Spool alerts once for that segment, flags the take
+"possible dropout" and goes on recording.
+
 A disconnect, a stream moved to another input, or a stall (frames stop arriving
 while the player is still present) closes the current segment and alerts. Spool
 then waits a limited time for the same, positively identified player. If it

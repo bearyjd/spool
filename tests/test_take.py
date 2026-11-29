@@ -84,6 +84,7 @@ def test_add_notice_adds_the_matching_flag(kind):
         "overrun": ("overrun",),
         "gain_changed": ("gain_changed",),
         "resumed": ("gap",),
+        "dropout": ("possible_dropout",),
     }
     notice = Notice(kind, 1.0, "message")
     before = record()

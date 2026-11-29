@@ -47,6 +47,13 @@ class Audio:
 
 
 @dataclass(frozen=True)
+class Late:
+    """Audio captured already, delivered without time passing."""
+
+    pcm: bytes
+
+
+@dataclass(frozen=True)
 class Stall:
     """Time in which no frames arrive."""
 
@@ -70,9 +77,14 @@ class Moved:
 
 @dataclass(frozen=True)
 class Absent:
-    """The stream is lost and the player stays away for a while."""
+    """The stream is lost and the player stays away for a while.
+
+    It comes back as ``back`` (None: as it was), with ``queued`` waiting.
+    """
 
     seconds: float
+    back: Identity | None = None
+    queued: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -105,7 +117,7 @@ class FakeStream:
         self.identity = player.identity
         self._current: Identity | None = player.identity
         self._overruns = 0
-        self._queued = player.queued
+        self._queued, player.queued = player.queued, b""
         self._owed: int | None = None  # bytes the current run of read(0) still owes
         self.closed = False
 
@@ -133,6 +145,9 @@ class FakeStream:
             case Audio(pcm):
                 self._current = self.identity
                 return self._take(pcm, timeout_s, Audio)
+            case Late(pcm):
+                self._current = self.identity
+                return self._take(pcm, timeout_s, Late, paced=False)
             case Moved(to, pcm):
                 self._current = to
                 return self._take(pcm, timeout_s, lambda rest: Moved(to, rest))
@@ -144,8 +159,10 @@ class FakeStream:
                 return b""
             case Lost(kind):
                 raise StreamLost("the fake stream was lost", kind=kind)
-            case Absent(seconds):
+            case Absent(seconds, back, queued):
                 self._player.absent_until = self._player.clock() + seconds
+                self._player.identity = back or self._player.identity
+                self._player.queued = queued
                 raise StreamLost("the fake player went away")
             case _:
                 raise item
@@ -166,13 +183,14 @@ class FakeStream:
         self._player.clock.advance(len(new) / BYTES_PER_FRAME / RATE)
         self._queued += new
 
-    def _take(self, pcm: bytes, timeout_s: float, again) -> bytes:
+    def _take(self, pcm: bytes, timeout_s: float, again, paced: bool = True) -> bytes:
         """At most ``timeout_s`` of the audio; the rest stays in the script."""
         size = round(timeout_s * RATE) * BYTES_PER_FRAME
         chunk, rest = pcm[:size], pcm[size:]
         if rest:
             self._player.script.appendleft(again(rest))
-        self._player.clock.advance(len(chunk) / BYTES_PER_FRAME / RATE)
+        if paced:
+            self._player.clock.advance(len(chunk) / BYTES_PER_FRAME / RATE)
         return chunk
 
     def current_identity(self) -> Identity | None:
@@ -231,14 +249,19 @@ class FakePlayer:
 
 
 class FakeMixer:
-    """A volume control that reads back ``offset_db`` away from what was set."""
+    """A volume control that reads back ``offset_db`` away from what was set.
+
+    Given a ``player``, it refuses any instance but the one attached now.
+    """
 
     def __init__(
         self,
         offset_db: float = 0.0,
         error: Exception | None = None,
         log: list | None = None,
+        player: FakePlayer | None = None,
     ) -> None:
+        self.player = player
         self.offset_db = offset_db
         self.error = error
         self.db = 0.0
@@ -250,6 +273,8 @@ class FakeMixer:
         self.log.append(call)
         if self.error:
             raise self.error
+        if self.player and call[1] != self.player.identity:
+            raise StreamLost("that instance of the fake player is gone")
 
     def range_db(self, identity: Identity) -> tuple[float, float]:
         self._call("range_db", identity)
@@ -291,6 +316,7 @@ def harness(
         "player": player,
         "mixer": FakeMixer(),
         "now": clock,
+        "sleep": clock.advance,
         "notify": notices.append,
         "stop_requested": player.stop_requested,
         "play_confirmed": lambda: False,

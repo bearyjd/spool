@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 KINDS = (
     "clipping", "channel_lost", "zeros", "silence", "repeat", "no_frames",
-    "disconnected", "moved", "resumed", "gain_changed", "overrun", "disk_low",
-    "disk_full", "startup_timeout", "cap_reached", "interrupted",
+    "disconnected", "moved", "resumed", "gain_changed", "overrun", "dropout",
+    "disk_low", "disk_full", "startup_timeout", "cap_reached", "interrupted",
 )  # fmt: skip
 
 
