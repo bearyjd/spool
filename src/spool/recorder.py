@@ -20,6 +20,7 @@ from spool.take import Segment, TakeRecord, add_notice, finish, save_take, segme
 from spool.wav import UnsyncedError, WavWriter
 
 READ_TIMEOUT_S = 0.25
+DRAIN_LIMIT_S = 1.0  # waiting audio is discarded within this, or the take ends
 DEFAULT_REPEAT = RepeatParams()
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ class _Capture:
             self._release(stream)
 
     def _arm(self, stream: Stream, identity: Identity) -> _End | None:
-        """Check the stream and set the gain. Nothing is read before this passes."""
+        """Check the stream and set the gain. No audio is kept before this passes."""
         if not stream.identity.same_player(identity):
             message = "the audio stream is not from the expected player"
             return _End("moved", "moved", message)
@@ -120,9 +121,21 @@ class _Capture:
         found = self._deps.mixer.get_db(stream.identity)
         # Written this way round so that a read-back of NaN is refused too.
         if abs(found - gain) <= self._limits.gain_tolerance_db:
-            return None
+            return self._discard_waiting(stream)
         message = f"the input gain reads back as {found:.1f} dB, not {gain:.1f} dB"
         return _End("error", "gain_changed", message)
+
+    def _discard_waiting(self, stream: Stream) -> _End | None:
+        """Drop the audio captured while the gain was not yet verified."""
+        give_up_at = self._deps.now() + DRAIN_LIMIT_S
+        try:
+            while stream.read(0):
+                if self._deps.now() >= give_up_at:
+                    message = "audio from before the gain was verified kept arriving"
+                    return self._stop() or _End("error", "interrupted", message)
+        except (SourceError, OSError) as error:
+            return self._fault(error)
+        return None
 
     def _loop(self, stream: Stream) -> _End:
         self._armed_at = self._deps.now()

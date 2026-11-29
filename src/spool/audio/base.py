@@ -43,7 +43,14 @@ class Stream(Protocol):
     identity: Identity  # what was opened
 
     def read(self, timeout_s: float) -> bytes:
-        """Whole frames in the order captured; b"" if none arrived in time."""
+        """Whole frames in the order captured; b"" if none arrived in time.
+
+        Capture runs from ``open``, so audio may be waiting. ``read(0)`` returns
+        at once with frames already captured, and b"" only when nothing captured
+        before the call is left to deliver, wherever the backend or the system
+        holds it. The recorder relies on this to discard the audio from before
+        the gain was verified.
+        """
         ...
 
     def current_identity(self) -> Identity | None:

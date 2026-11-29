@@ -14,6 +14,7 @@ from spool.repeat import RepeatParams
 from spool.take import TakeRecord, create_take_dir, save_take
 
 FULL_SCALE = 32768
+QUEUED_READ_S = 0.125  # the most waiting audio that one read returns
 PLAYER = Identity("ffff:0001", "SN0001", "1/4")
 
 
@@ -91,17 +92,26 @@ class FakeClock:
 
 
 class FakeStream:
-    """Plays the player's script. An exception in the script is raised by a read."""
+    """Plays the player's script. An exception in the script is raised by a read.
+
+    Audio queued at open is returned first, whatever the timeout, and takes no
+    time: it was captured already.
+    """
 
     def __init__(self, player: "FakePlayer") -> None:
         self._player = player
         self.identity = player.identity
         self._current: Identity | None = player.identity
         self._overruns = 0
+        self._queued = player.queued
         self.closed = False
 
     def read(self, timeout_s: float) -> bytes:
-        self._player.log.append(("read",))
+        self._player.log.append(("read", timeout_s))
+        if self._queued:
+            size = round(QUEUED_READ_S * RATE) * BYTES_PER_FRAME
+            chunk, self._queued = self._queued[:size], self._queued[size:]
+            return chunk
         script = self._player.script
         while script and isinstance(script[0], Overrun):
             script.popleft()
@@ -164,8 +174,10 @@ class FakePlayer:
         open_error: Exception | None = None,
         close_error: Exception | None = None,
         log: list | None = None,
+        queued: bytes = b"",
     ) -> None:
         self.script = deque(script)
+        self.queued = queued
         self.clock = clock
         self.identity = identity
         self.stop = stop

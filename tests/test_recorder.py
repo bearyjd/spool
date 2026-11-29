@@ -14,6 +14,7 @@ from fakes import (
     FakeClock,
     FakeMixer,
     FakePlayer,
+    FakeStream,
     Lost,
     Moved,
     Stall,
@@ -281,7 +282,8 @@ def test_stream_is_opened_and_gain_verified_before_any_read(tmp_path):
         ("open",),
         ("set_db", PLAYER, -3.0),
         ("get_db", PLAYER),
-        ("read",),
+        ("read", 0),  # nothing was waiting
+        ("read", 0.25),
     ]
 
 
@@ -347,7 +349,7 @@ def test_gain_that_does_not_read_back_ends_the_take(tmp_path, offset):
     )
     assert (record.status, record.stop_reason) == ("interrupted", "error")
     assert kinds(notices) == ["gain_changed"] and record.segments == ()
-    assert ("read",) not in log
+    assert "read" not in [entry[0] for entry in log]
 
 
 @pytest.mark.parametrize("offset", [1.0, -1.0])
@@ -363,6 +365,74 @@ def test_no_gain_leaves_the_mixer_alone(tmp_path):
     mixer = FakeMixer()
     record, _, _ = harness(tmp_path, [Audio(tone(-12, 0.5))], mixer=mixer, gain_db=None)
     assert record.status == "complete" and mixer.calls == []
+
+
+def test_audio_queued_before_the_gain_is_verified_is_discarded(tmp_path):
+    clock, log = FakeClock(), []
+    early, audio = tone(0, 0.5, hz=1000), tone(-12, 0.5)
+    player = FakePlayer([Audio(audio)], clock, log=log, queued=early)
+    mixer = FakeMixer(log=log)
+    record, notices, take_dir = harness(
+        tmp_path, [], clock=clock, player=player, mixer=mixer
+    )
+    assert recorded(take_dir) == audio
+    assert record.segments[0].frames == len(audio) // BYTES_PER_FRAME
+    assert record.status == "complete" and notices == [] and record.flags == ()
+    reads = [entry[1] for entry in log if entry[0] == "read"]
+    assert reads == [0] * 5 + [0.25] * 2  # four queued chunks, then none left
+    assert [entry[0] for entry in log[:3]] == ["open", "set_db", "get_db"]
+
+
+def test_without_a_gain_queued_audio_is_kept(tmp_path):
+    early, audio = tone(-20, 0.5, hz=300), tone(-12, 0.5)
+    clock = FakeClock()
+    player = FakePlayer([Audio(audio)], clock, queued=early)
+    _, _, take_dir = harness(tmp_path, [], clock=clock, player=player, gain_db=None)
+    assert recorded(take_dir) == early + audio
+
+
+class FloodedStream(FakeStream):
+    """Audio is always waiting, however often it is read."""
+
+    def read(self, timeout_s: float) -> bytes:
+        self._player.clock.advance(0.125)
+        return tone(-12, 0.125)
+
+
+class FloodedPlayer(FakePlayer):
+    def open(self, identity):
+        return FloodedStream(self)
+
+
+@pytest.mark.parametrize(
+    "stop,reason,kind",
+    [(None, "error", "interrupted"), ("owner", "owner", None)],
+)
+def test_a_backlog_that_never_ends_stops_the_take(tmp_path, stop, reason, kind):
+    clock = FakeClock()
+    player = FloodedPlayer([], clock)
+    record, notices, take_dir = harness(
+        tmp_path, [], clock=clock, player=player, stop_requested=lambda: stop
+    )
+    assert (record.status, record.stop_reason) == ("interrupted", reason)
+    assert kinds(notices) == ([kind] if kind else [])
+    assert record.segments == () and not (take_dir / "seg-001.wav").exists()
+    assert clock() == 1.0
+    assert_saved(take_dir, record)
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [(Lost(), "disconnect"), (OSError(errno.EIO, "bad read"), "error")],
+)
+@pytest.mark.parametrize("stopping", [False, True])
+def test_failed_discard_ends_the_take(tmp_path, failure, reason, stopping):
+    # The failure is met by the first read, the one that discards.
+    script = [failure] if stopping else [failure, Stall(1.0)]
+    record, _, _ = harness(tmp_path, script)
+    expected = "owner" if stopping else reason
+    assert (record.status, record.stop_reason) == ("interrupted", expected)
+    assert record.segments == ()
 
 
 @pytest.mark.parametrize(
