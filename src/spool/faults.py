@@ -22,7 +22,8 @@ DRAIN_LIMIT_S = 1.0  # waiting audio is discarded within this, or arming fails
 POLL_S = 1.0  # how often an absent player is looked for
 # How much audio read as it came must still be short before that means loss.
 DROPOUT_CONFIRM_S = 1.0
-# A read that waited at least this share of its audio's length found none queued.
+# A read that waited at least this share of its audio's length found none queued,
+# even if it returned as much as it could.
 CAUGHT_UP_SHARE = 0.5
 
 # How each kind of stream loss but a stall is described.
@@ -296,6 +297,15 @@ def final_checks(
     return notices
 
 
+def _caught_up(frames: int, waited_s: float) -> bool:
+    """Whether a timed read of the capture loop left no audio waiting.
+
+    A short read did, however long the pass before it took (see ``Stream.read``).
+    """
+    short = frames < round(READ_TIMEOUT_S * RATE)
+    return short or waited_s >= frames / RATE * CAUGHT_UP_SHARE
+
+
 @dataclass(frozen=True)
 class Dropout:
     """One segment's accepted audio against the clock, to find silent loss.
@@ -304,9 +314,9 @@ class Dropout:
     them.
 
     A shortfall may only be late audio that is still waiting to be read, so it
-    means loss once capture has caught up: it goes on over later reads that had
-    to wait for their audio, or reads come back empty and capture is then
-    stopped. Waiting audio comes at once, however long the pass around its read
+    means loss once capture has caught up: it goes on over later reads that left
+    none waiting, or reads come back empty and capture is then stopped. Waiting
+    audio comes at once and in full reads, however long the pass around each
     takes, and ends the shortfall.
     """
 
@@ -315,7 +325,7 @@ class Dropout:
     frames: int = 0
     reported: bool = False
     short_from_s: float | None = None  # take time at which a shortfall first showed
-    held_s: float = 0.0  # audio since then from reads that had to wait for it
+    held_s: float = 0.0  # audio since then from reads that had caught up
     empty_at: float | None = None  # the last empty read since the latest audio
 
     def _shortfall(self, until: float, limits: Limits) -> float | None:
@@ -349,10 +359,9 @@ class Dropout:
         if self.short_from_s is None:
             # This may be the first of the late audio: later reads will tell.
             return replace(seen, short_from_s=at_s), ()
-        audio_s = frames / RATE
-        if waited_s < audio_s * CAUGHT_UP_SHARE:
+        if not _caught_up(frames, waited_s):
             return seen, ()  # it was queued: more may be
-        held_s = self.held_s + audio_s
+        held_s = self.held_s + frames / RATE
         seen = replace(seen, held_s=held_s)
         if held_s < DROPOUT_CONFIRM_S:
             return seen, ()

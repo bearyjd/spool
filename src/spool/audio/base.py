@@ -46,7 +46,13 @@ class Stream(Protocol):
         """Whole frames in the order captured; b"" if none arrived in time.
 
         Capture runs from ``open`` and goes on between calls, so audio may be
-        waiting. ``read(0)`` calls with no other read between them, up to the first
+        waiting. A read with a timeout that finds audio waiting returns at once,
+        with at least ``timeout_s`` worth of it, or with all of it if there is
+        less, however small the pieces it was captured or queued in. So a read
+        that returns less than ``timeout_s`` worth left none waiting; the recorder
+        relies on this to tell lost audio from late audio.
+
+        ``read(0)`` calls with no other read between them, up to the first
         that returns b"", are a run. For the instant of its first call:
 
         - The run returns every frame captured before then, partial periods

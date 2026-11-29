@@ -2,6 +2,7 @@
 
 A slow pass is time spent outside ``read``; the audio captured meanwhile then
 arrives at once (``Late``). Time in which reads come back empty is a ``Stall``.
+A caught-up backend may return one period at a time (``periods``).
 """
 
 import pytest
@@ -27,6 +28,16 @@ def slow_passes(clock, delays, every=0.0):
         clock.advance(waiting.pop(seconds, every))
 
     return show
+
+
+def periods(seconds, pass_s):
+    """Caught-up reads that each return one 21 ms period as soon as it is there.
+
+    A read waits only for what the pass before it, ``pass_s`` long, left of the
+    period.
+    """
+    period = Late(tone(-12, 0.021), read_s=0.021 - pass_s)
+    return [period] * round(seconds / 0.021)
 
 
 @pytest.mark.parametrize("delay", [2.5, 8.0])
@@ -105,6 +116,36 @@ def test_a_loss_is_reported_when_busy_passes_shorten_the_reads(tmp_path):
         tmp_path, script, clock=clock, show=show, limits=Limits()
     )
     assert kinds(notices) == ["dropout"] and record.flags == ("possible_dropout",)
+
+
+@pytest.mark.parametrize("fault", [[], [Lost()]], ids=["stop", "fault"])
+@pytest.mark.parametrize("after_s", [0.2, 4.0])
+@pytest.mark.parametrize("pass_s", [0.005, 0.015, 0.020])
+def test_a_loss_is_reported_when_reads_return_each_period(
+    tmp_path, pass_s, after_s, fault
+):
+    clock = FakeClock()
+    show = slow_passes(clock, {}, every=pass_s)
+    script = [Audio(HALF), Stall(3.0), *periods(after_s, pass_s), *fault]
+    record, notices, _ = harness(
+        tmp_path,
+        script,
+        clock=clock,
+        show=show,
+        limits=Limits(reconnect_s=2.0),
+    )
+    assert kinds(notices).count("dropout") == 1
+    assert "possible_dropout" in record.flags
+
+
+def test_late_audio_followed_by_period_reads_is_not_a_dropout(tmp_path):
+    clock = FakeClock()
+    show = slow_passes(clock, {0.5: 3.0}, every=0.015)
+    script = [Audio(HALF), Late(tone(-12, 3.0)), *periods(2.0, 0.015)]
+    record, notices, _ = harness(
+        tmp_path, script, clock=clock, show=show, limits=Limits()
+    )
+    assert notices == [] and record.flags == ()
 
 
 def test_a_stop_as_delayed_audio_starts_to_arrive_is_not_a_dropout(tmp_path):
