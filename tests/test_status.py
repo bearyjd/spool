@@ -1,5 +1,13 @@
 import pytest
-from takes import dead_take, finished_segment, make_tape, snapshot
+from takes import (
+    NESTING_DEPTHS,
+    damage,
+    dead_take,
+    finished_segment,
+    make_tape,
+    nest_calibration,
+    snapshot,
+)
 
 from spool import status as status_module
 from spool.limits import RATE
@@ -89,10 +97,11 @@ def test_dead_take_not_yet_recovered_is_not_shown_as_recording(tmp_path):
 def test_take_finished_while_status_looked_is_shown_finished(tmp_path, monkeypatch):
     folder = dead_take(make_tape(tmp_path))
 
-    def finish_then_answer(root):
+    def finish_then_answer(root, take_dir):
         save_take(folder, finish(load_take(folder), "owner"))
+        return False
 
-    monkeypatch.setattr(status_module, "active_take", finish_then_answer)
+    monkeypatch.setattr(status_module, "is_live", finish_then_answer)
     text = render_status(tmp_path)
     assert step_of(text, "002") == "captured"
     assert "take 01  complete (owner)" in text
@@ -107,6 +116,51 @@ def test_status_shows_the_bad_segment_of_a_recovered_take(tmp_path):
 
     assert "take 01  interrupted (killed)" in text
     assert "interrupted: seg-002.wav could not be recovered" in text
+
+
+def test_a_live_take_is_recording_under_every_alias(tmp_path):
+    tape = make_tape(tmp_path)
+    (tmp_path / "003").symlink_to("002")
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe("002", 1)
+        dead_take(tape)
+        (tape / "takes" / "02").symlink_to("01")
+        text = render_status(tmp_path)
+    assert step_of(text, "002") == step_of(text, "003") == "recording"
+    assert [line.strip() for line in text.splitlines() if "take " in line] == [
+        "take 01  recording",
+        "take 02  recording",
+    ] * 2
+
+
+@pytest.mark.parametrize("depth", NESTING_DEPTHS)
+def test_deeply_nested_record_never_crashes_status(tmp_path, depth):
+    tape = make_tape(tmp_path)
+    nest_calibration(add_take(tape, 1), depth)
+    add_take(tape, 2)
+    text = render_status(tmp_path)
+    assert step_of(text, "002") == "captured"
+    assert "take 01  " in text and "take 02  complete (owner)" in text
+
+
+def test_unwritable_text_in_a_record_does_not_cost_the_table(tmp_path):
+    tape = make_tape(tmp_path)
+    notice = {"kind": "zeros", "at_s": 0, "message": "\udce9"}
+    damage(add_take(tape, 1), notices=[notice])
+    add_take(tape, 2)
+    text = render_status(tmp_path)
+    text.encode("utf-8")
+    assert "take 01  cannot read the record" in text
+    assert "take 02  complete (owner)" in text
+
+
+def test_control_characters_in_a_warning_are_escaped(tmp_path):
+    message = "gone\x1b[2J\r\n002  captured"
+    add_take(make_tape(tmp_path), 1, notices=(Notice("zeros", 1.0, message),))
+    text = render_status(tmp_path)
+    assert "\x1b" not in text and "\r" not in text
+    assert f"0:00:01  zeros: {message!r}" in text
+    assert len(text.splitlines()) == 3  # tape, take and the one warning
 
 
 def test_status_reports_take_folder_without_record(tmp_path):

@@ -8,7 +8,7 @@ import pytest
 
 from spool import lock as lock_module
 from spool.library import LibraryError
-from spool.lock import LOCK_FILE, Busy, RecordingLock, active_take
+from spool.lock import LOCK_FILE, Busy, RecordingLock, active_take, is_live
 
 HOLDER = """
 import sys, time
@@ -88,6 +88,35 @@ def test_unreadable_description_names_no_take(tmp_path, content):
     with RecordingLock.acquire(tmp_path):
         (tmp_path / LOCK_FILE).write_bytes(content)
         assert active_take(tmp_path) is None
+
+
+def test_the_live_take_is_known_by_its_folder_not_its_name(tmp_path):
+    (tmp_path / "002" / "takes" / "01").mkdir(parents=True)
+    (tmp_path / "002" / "takes" / "03").mkdir()
+    (tmp_path / "002" / "takes" / "02").symlink_to("01")
+    (tmp_path / "003").symlink_to("002")
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe("002", 1)
+        for tape, take in (("002", "01"), ("002", "02"), ("003", "01"), ("003", "02")):
+            assert is_live(tmp_path, tmp_path / tape / "takes" / take)
+        assert not is_live(tmp_path, tmp_path / "002" / "takes" / "03")
+        assert not is_live(tmp_path, tmp_path / "003" / "takes" / "03")
+
+
+@pytest.mark.parametrize("tape,take", [("002", 2), ("009", 1)])
+def test_no_take_is_live_before_the_described_folder_exists(tmp_path, tape, take):
+    folder = tmp_path / "002" / "takes" / "01"
+    folder.mkdir(parents=True)
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe(tape, take)
+        assert not is_live(tmp_path, folder)
+
+
+def test_no_take_is_live_when_nobody_records(tmp_path):
+    folder = tmp_path / "002" / "takes" / "01"
+    folder.mkdir(parents=True)
+    (tmp_path / LOCK_FILE).write_text('{"tape": "002", "take": 1}')  # stale
+    assert not is_live(tmp_path, folder)
 
 
 def probe(path):

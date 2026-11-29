@@ -4,7 +4,7 @@ import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from spool.fsutil import fsync_dir, read_json, write_json
+from spool.fsutil import encode_json, fsync_dir, read_json, write_json
 from spool.library import safe_path
 from spool.notice import Notice
 
@@ -94,6 +94,10 @@ def segment_files(take_dir: Path) -> tuple[str, ...]:
     return tuple(name for _, name in found)
 
 
+def take_folder_name(number: int) -> str:
+    return f"{number:02d}"
+
+
 def take_dirs(tape: Path) -> tuple[tuple[int, Path], ...]:
     """A tape's take folders and their numbers, in number order."""
     try:
@@ -125,16 +129,20 @@ def create_take_dir(tape: Path, number: int) -> Path:
         pass
     else:
         fsync_dir(tape)
-    folder = safe_path(takes) / f"{number:02d}"
+    folder = safe_path(takes) / take_folder_name(number)
     folder.mkdir()
     fsync_dir(folder.parent)
     return folder
 
 
+def _data(record: TakeRecord) -> dict:
+    """The record as it is stored."""
+    return {"version": RECORD_VERSION, **asdict(record)}
+
+
 def save_take(take_dir: Path, record: TakeRecord) -> None:
     """Replace the take's record, atomically and durably."""
-    data = {"version": RECORD_VERSION, **asdict(record)}
-    write_json(take_dir / RECORD_FILE, data)
+    write_json(take_dir / RECORD_FILE, _data(record))
 
 
 def _is_count(value: object) -> bool:
@@ -219,6 +227,11 @@ def load_take(take_dir: Path) -> TakeRecord:
     path = take_dir / RECORD_FILE
     data = read_json(path)
     try:
-        return _decode(data)
-    except (KeyError, TypeError, ValueError) as error:
+        record = _decode(data)
+        encode_json(_data(record))  # one that cannot be saved again is damaged too
+    except UnicodeError as error:  # its full text would repeat the whole record
+        message = f"{path}: not a take record: text that is not valid UTF-8"
+        raise ValueError(message) from error
+    except (KeyError, TypeError, ValueError, RecursionError) as error:
         raise ValueError(f"{path}: not a take record: {error!r}") from error
+    return record

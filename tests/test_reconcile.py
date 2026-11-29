@@ -5,9 +5,12 @@ from pathlib import Path
 import pytest
 from takes import (
     HEADER_BYTES,
+    NESTING_DEPTHS,
+    damage,
     dead_take,
     finished_segment,
     make_tape,
+    nest_calibration,
     pcm,
     snapshot,
     unfinished_segment,
@@ -106,6 +109,95 @@ def test_other_takes_are_recovered_while_one_is_live(tmp_path, reports):
     assert load_take(second / "takes" / "02").status == "recording"
 
 
+def alias_tape(root):
+    (root / "003").symlink_to("002")
+
+
+def alias_tape_by_full_path(root):
+    (root / "001").symlink_to(root / "002")
+
+
+def alias_take(root):
+    (root / "002" / "takes" / "02").symlink_to("01")
+
+
+def alias_takes_folder(root):
+    (root / "003").mkdir()
+    (root / "003" / "state").write_text('{"version": 1}')
+    (root / "003" / "takes").symlink_to("../002/takes")
+
+
+ALIASES = (alias_tape, alias_tape_by_full_path, alias_take, alias_takes_folder)
+
+
+@pytest.mark.parametrize("make_alias", ALIASES)
+def test_no_alias_lets_the_live_take_be_recovered(tmp_path, reports, make_alias):
+    tape = make_tape(tmp_path)
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe("002", 1)
+        folder = dead_take(tape)
+        with (folder / "seg-001.wav").open("ab") as file:
+            file.write(b"\x01")  # the recorder is in the middle of a frame
+        make_alias(tmp_path)
+        before = snapshot(tmp_path)
+        assert run(tmp_path, reports) == ()
+        assert snapshot(tmp_path) == before
+    assert reports == []
+
+
+def test_take_described_by_an_alias_is_left_alone(tmp_path, reports):
+    tape = make_tape(tmp_path)
+    alias_tape(tmp_path)
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe("003", 1)
+        dead_take(tape)
+        before = snapshot(tmp_path)
+        assert run(tmp_path, reports) == ()
+        assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("make_alias", ALIASES)
+def test_dead_take_with_an_alias_is_recovered_once(tmp_path, reports, make_alias):
+    dead_take(make_tape(tmp_path))
+    make_alias(tmp_path)
+    assert len(run(tmp_path, reports)) == 1
+    assert reports == []
+
+
+def test_dead_take_is_recovered_before_the_next_has_a_folder(tmp_path, reports):
+    dead_take(make_tape(tmp_path))
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe("002", 2)
+        assert len(run(tmp_path, reports)) == 1
+    assert reports == []
+
+
+@pytest.mark.parametrize("depth", NESTING_DEPTHS)
+def test_deeply_nested_record_never_crashes_reconcile(tmp_path, reports, depth):
+    tape = make_tape(tmp_path)
+    nest_calibration(dead_take(tape, 1), depth)
+    dead_take(tape, 2)
+    recovered = [record.number for _, record in run(tmp_path, reports)]
+    assert recovered in ([2], [1, 2])
+    assert len(reports) == 2 - len(recovered)
+
+
+def test_unwritable_text_in_a_record_is_reported_and_left_alone(tmp_path, reports):
+    tape = make_tape(tmp_path)
+    bad = dead_take(tape, 1)
+    notice = {"kind": "zeros", "at_s": 0, "message": "\udce9"}
+    damage(bad, notices=[notice])
+    dead_take(tape, 2)
+    before = snapshot(bad)
+
+    recovered = run(tmp_path, reports)
+
+    assert [record.number for _, record in recovered] == [2]
+    assert snapshot(bad) == before
+    assert len(reports) == 1
+    reports[0].encode("utf-8")
+
+
 def test_take_started_during_reconcile_is_left_alone(tmp_path, monkeypatch, reports):
     """A recorder starts just as reconcile reads the take's record."""
     folder = create_take_dir(make_tape(tmp_path), 1)
@@ -134,13 +226,13 @@ def test_take_saved_between_load_and_check_is_left_alone(
     folder = dead_take(make_tape(tmp_path))
     saved = {}
 
-    def finish_then_answer(root):
+    def finish_then_answer(root, take_dir):
         record = replace(load_take(folder), status="complete", stop_reason="owner")
         save_take(folder, record)
         saved.update(snapshot(tmp_path))
-        # the recorder has already released the lock
+        return False  # the recorder has already released the lock
 
-    monkeypatch.setattr(reconcile_module, "active_take", finish_then_answer)
+    monkeypatch.setattr(reconcile_module, "is_live", finish_then_answer)
     assert run(tmp_path, reports) == ()
     assert snapshot(tmp_path) == saved
 

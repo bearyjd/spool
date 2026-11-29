@@ -88,3 +88,10 @@ def test_read_json_names_a_bad_file(tmp_path, text):
 def test_fsync_dir_reports_a_missing_folder(tmp_path):
     with pytest.raises(FileNotFoundError):
         fsync_dir(tmp_path / "missing")
+
+
+def test_read_json_reports_nesting_too_deep_to_read_as_bad_content(tmp_path):
+    path = tmp_path / "state"
+    path.write_text('{"a": ' * 100_000 + "1" + "}" * 100_000)
+    with pytest.raises(ValueError, match="state: not valid JSON"):
+        read_json(path)

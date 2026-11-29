@@ -14,7 +14,7 @@ from spool.library import (
     tape_dir,
 )
 from spool.limits import RATE
-from spool.lock import active_take
+from spool.lock import is_live
 from spool.notice import Notice
 from spool.take import (
     Segment,
@@ -102,11 +102,11 @@ def _recovered(
 
 
 def _recover_take(
-    root: Path, take: tuple[str, int], take_dir: Path, save: Save
+    root: Path, take_dir: Path, save: Save
 ) -> tuple[TakeRecord, tuple[str, ...]] | None:
     # The order matters. A recorder describes its take before creating it, so a
     # record loaded first belongs to a recorder the check can see.
-    if _unfinished(take_dir) is None or active_take(root) == take:
+    if _unfinished(take_dir) is None or is_live(root, take_dir):
         return None
     # Loaded again: the recorder may have saved and let go since the first load.
     record = _unfinished(take_dir)
@@ -132,7 +132,7 @@ def _recover_tape(
     for number, take_dir in takes:
         label = f"tape {name} take {number:02d}"
         try:
-            outcome = _recover_take(root, (name, number), take_dir, save)
+            outcome = _recover_take(root, take_dir, save)
         except (OSError, ValueError) as error:
             report(f"{label} was not recovered: {error}")
             continue

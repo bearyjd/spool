@@ -13,6 +13,7 @@ from typing import Self
 
 from spool.library import safe_path
 from spool.limits import LOCK_POLL_S, LOCK_RETRY_S
+from spool.take import TAKES_FOLDER, take_folder_name
 
 LOCK_FILE = ".record.lock"
 DESCRIPTION_BYTES = 1024  # far more than any description takes
@@ -111,3 +112,20 @@ def active_take(root: Path) -> tuple[str, int] | None:
         return _parse(os.read(descriptor, DESCRIPTION_BYTES))
     finally:
         os.close(descriptor)
+
+
+def is_live(root: Path, take_dir: Path) -> bool:
+    """Whether ``take_dir`` is the folder of the take being recorded now.
+
+    Judged by which folder it is, not what it is called: through links one folder
+    can be reached under several tape and take names.
+    """
+    live = active_take(root)
+    if live is None:
+        return False
+    tape, number = live
+    described = root / tape / TAKES_FOLDER / take_folder_name(number)
+    try:
+        return take_dir.samefile(described)
+    except FileNotFoundError:
+        return False  # the recorder has described its take but not yet made it

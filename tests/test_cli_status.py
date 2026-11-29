@@ -1,5 +1,5 @@
 import pytest
-from takes import dead_take, make_tape
+from takes import damage, dead_take, make_tape, nest_calibration
 
 from spool.cli import main
 from spool.take import RECORD_FILE, create_take_dir, load_take
@@ -45,6 +45,21 @@ def test_status_says_why_a_take_could_not_be_recovered(library, capsys):
     out, err = capsys.readouterr()
     assert err.startswith("warning: tape 002 take 01")
     assert "cannot read the record" in out
+
+
+@pytest.mark.parametrize("damaged", ["nested", "surrogate"])
+def test_status_prints_the_table_despite_a_damaged_record(library, capsys, damaged):
+    folder = dead_take(make_tape(library))
+    if damaged == "nested":
+        nest_calibration(folder, 100_000)
+    else:
+        damage(folder, notices=[{"kind": "zeros", "at_s": 0, "message": "\udce9"}])
+
+    assert main(["status"]) == 0
+
+    out, err = capsys.readouterr()
+    assert "002  needs attention" in out
+    assert "error:" not in err
 
 
 def test_status_of_a_missing_library(library, capsys):

@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from takes import make_tape, snapshot
+from takes import NESTING_DEPTHS, make_tape, nest_calibration, snapshot
 
 from spool import take as take_module
 from spool.library import LibraryError
@@ -154,12 +154,37 @@ SEGMENT = {"file": "seg-001.wav", "frames": 1, "gap_before_s": 0.0}
         broken(flags=["shiny"]),
         broken(flags="gap"),
         broken(source_sha256=[1]),
+        # Lone surrogates: readable as JSON escapes, but not writable as text.
+        broken(notices=[{"kind": "zeros", "at_s": 0, "message": "a \udce9"}]),
+        broken(source_sha256=["\udce9"]),
+        broken(calibration={"note": "\udce9"}),
+        broken(calibration={"\udce9": 1}),
+        broken(**{"\udce9": 1}),
     ],
 )  # fmt: skip
 def test_bad_record_is_a_value_error_naming_the_file(tmp_path, edit):
     save_take(tmp_path, record())
     path = tmp_path / RECORD_FILE
     path.write_text(edit(json.loads(path.read_text())))
+    with pytest.raises(ValueError, match=RECORD_FILE):
+        load_take(tmp_path)
+
+
+@pytest.mark.parametrize("depth", NESTING_DEPTHS)
+def test_record_loads_only_if_it_can_be_saved_again(tmp_path, depth):
+    save_take(tmp_path, record())
+    nest_calibration(tmp_path, depth)
+    try:
+        loaded = load_take(tmp_path)
+    except ValueError as error:
+        assert RECORD_FILE in str(error)
+    else:
+        save_take(tmp_path, loaded)
+
+
+def test_deeply_nested_record_is_a_value_error(tmp_path):
+    save_take(tmp_path, record())
+    nest_calibration(tmp_path, 3000)
     with pytest.raises(ValueError, match=RECORD_FILE):
         load_take(tmp_path)
 

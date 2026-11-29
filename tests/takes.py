@@ -1,9 +1,11 @@
 """Tapes and takes made from synthetic bytes, for the take, recovery and status tests."""
 
+import json
 from pathlib import Path
 
 from spool.limits import BYTES_PER_FRAME, RATE
 from spool.take import (
+    RECORD_FILE,
     Segment,
     TakeRecord,
     create_take_dir,
@@ -55,3 +57,21 @@ def snapshot(root: Path) -> dict:
         str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
         for path in sorted(root.rglob("*"))
     }
+
+
+# From depths that read but cannot be written back to depths that cannot be read.
+NESTING_DEPTHS = (400, 700, 1000, 3000, 100_000)
+
+
+def nest_calibration(folder: Path, depth: int) -> None:
+    """Give the take's record a value nested ``depth`` deep."""
+    path = folder / RECORD_FILE
+    data = json.loads(path.read_text()) | {"calibration": "HERE"}
+    nested = '{"a": ' * depth + "1" + "}" * depth
+    path.write_text(json.dumps(data).replace('"HERE"', nested))
+
+
+def damage(folder: Path, **changes) -> None:
+    """Change values in the take's record, escaping whatever JSON must."""
+    path = folder / RECORD_FILE
+    path.write_text(json.dumps(json.loads(path.read_text()) | changes))
