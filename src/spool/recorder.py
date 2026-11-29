@@ -142,20 +142,20 @@ class _Capture:
         try:
             end = arm(self._stream, identity, gain, self._deps, self._limits)
             if end is None:
-                self._adopt()
+                self._adopt(self._stream.overruns())
         except (SourceError, OSError) as error:
             return self._fault(error)
         if end is None or end.recoverable:
             return end
         return self._stop() or end
 
-    def _adopt(self) -> None:
-        """Start watching a stream that has been armed."""
+    def _adopt(self, overruns: int) -> None:
+        """Start watching an armed stream; ``overruns`` is its count after arming."""
         now = self._deps.now()
         if self._armed_at is None:
             self._armed_at = now
         self._alive_at = now
-        self._watch = Watch(now, self._stream.overruns())
+        self._watch = Watch(now, overruns)
 
     def _loop(self) -> End:
         while (end := self._pass()) is None:
@@ -206,16 +206,18 @@ class _Capture:
             self._note(notice)
         since, length, _ = self._time_limit()
         reconnect_by = self._deps.now() + self._limits.reconnect_s
+        overruns: list[int] = []  # of each reopened stream, as armed
         found = wait_for_player(
             identity,
             self._record.gain_db,
             self._deps,
             self._limits,
             min(reconnect_by, since + length),
+            overruns.append,
         )
         if found is None:
             return self._gave_up(fault.reason)
-        self._resume(*found)
+        self._resume(*found, overruns[-1])
         return None
 
     def _gave_up(self, reason: str) -> End:
@@ -231,10 +233,10 @@ class _Capture:
         )
         return End(reason, "interrupted", message)
 
-    def _resume(self, stream: Stream, chunk: bytes) -> None:
+    def _resume(self, stream: Stream, chunk: bytes, overruns: int) -> None:
         read_at = self._deps.now()
         self._stream = stream
-        self._adopt()
+        self._adopt(overruns)
         message = "the player is back; recording goes on in a new segment"
         self._note(Notice("resumed", self._seconds, message))
         self._take_in(chunk, read_at)

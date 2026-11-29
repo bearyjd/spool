@@ -6,6 +6,7 @@ checked on the stream; lost audio is found by comparing it with the clock.
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -137,6 +138,7 @@ def _try_resume(
     deps: "Deps",
     limits: Limits,
     deadline: float,
+    armed: Callable[[int], object],
 ) -> tuple[Stream, bytes] | None:
     current = deps.player.find()
     if current is None or not current.same_player(identity):
@@ -146,6 +148,7 @@ def _try_resume(
     try:
         refused = arm(stream, identity, gain_db, deps, limits)
         if refused is None:
+            armed(stream.overruns())
             chunk = _first_bytes(stream, deps, limits, deadline)
         else:
             logger.info("the player is not back yet: %s", refused.message)
@@ -161,6 +164,7 @@ def wait_for_player(
     deps: "Deps",
     limits: Limits,
     deadline: float,
+    armed: Callable[[int], object] = lambda overruns: None,
 ) -> tuple[Stream, bytes] | None:
     """Look for the same player each second until it records again.
 
@@ -168,10 +172,13 @@ def wait_for_player(
     it, which are to be written first. None once a stop is asked for or
     ``deadline``, a time on ``deps.now``, has come. Whatever goes wrong with the
     player or the mixer means that it is not back yet.
+
+    ``armed`` is given a stream's overrun count as soon as it has been drained;
+    the last count given is that of the stream returned.
     """
     while not _wait_over(deps, deadline):
         try:
-            found = _try_resume(identity, gain_db, deps, limits, deadline)
+            found = _try_resume(identity, gain_db, deps, limits, deadline, armed)
         except (SourceError, OSError) as error:
             logger.info("the player is not back yet: %s", error)
             found = None

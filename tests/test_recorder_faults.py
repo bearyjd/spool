@@ -512,6 +512,14 @@ def test_overruns_before_the_gain_was_verified_are_not_reported(tmp_path):
     assert kinds(notices) == ["disconnected", "resumed"]
 
 
+def test_an_overrun_after_the_resume_drain_is_reported(tmp_path):
+    # The stall item outlasts the drain, so the overrun follows the baseline.
+    script = [Audio(FIRST), Lost(), Stall(0.1), Overrun(), Audio(SECOND)]
+    record, notices, _ = run(tmp_path, script)
+    assert kinds(notices) == ["disconnected", "resumed", "overrun"]
+    assert record.flags == ("gap", "overrun")
+
+
 def test_silent_loss_alerts_once_and_flags(tmp_path):
     first, rest = tone(-12, 1.0), tone(-12, 3.0)
     script = [Audio(first), Stall(1.5), Audio(rest)]
