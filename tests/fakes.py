@@ -1,7 +1,7 @@
 """Stand-ins for the player and its audio. Everything here is generated."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +16,7 @@ from spool.take import TakeRecord, create_take_dir, save_take
 FULL_SCALE = 32768
 QUEUED_READ_S = 0.125  # the most waiting audio that one read returns
 PLAYER = Identity("ffff:0001", "SN0001", "1/4")
+RESERVE_BYTES = 4096  # the disk reserve of every take run here
 
 
 def _sine(db: float, frames: int, hz: float) -> np.ndarray:
@@ -333,7 +334,7 @@ def harness(
         PLAYER,
         cap_s,
         Deps(**(defaults | deps)),
-        limits or Limits(),
+        replace(limits or Limits(), reserve_bytes=RESERVE_BYTES),
         repeat or RepeatParams(),
     )
     return done, notices, take_dir

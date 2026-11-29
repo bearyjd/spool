@@ -1,13 +1,19 @@
-"""Faults during capture, and the checks made on an open stream.
+"""Faults during capture, and the checks made on the stream and the disk.
 
 A lost, stalled or moved stream is recoverable: the same player is waited for and
 capture resumes into a new segment. The input gain and capture overruns are
 checked on the stream; lost audio is found by comparing it with the clock.
+
+A full disk ends capture. A reserve file holds space that is freed to finish the
+take's audio and record.
 """
 
+import errno
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from spool.audio.base import Identity, SourceError, Stream, StreamLost
@@ -25,6 +31,8 @@ DROPOUT_CONFIRM_S = 1.0
 # A read that waited at least this share of its audio's length found none queued,
 # even if it returned as much as it could.
 CAUGHT_UP_SHARE = 0.5
+RESERVE_FILE = ".reserve"  # in the take's folder
+MIB = 2**20
 
 # How each kind of stream loss but a stall is described.
 LOSSES = {
@@ -49,8 +57,18 @@ class End:
     recoverable: bool = False
 
 
+def is_disk_full(error: BaseException) -> bool:
+    return isinstance(error, OSError) and error.errno == errno.ENOSPC
+
+
+def disk_full(message: str) -> End:
+    return End("disk_full", "disk_full", message)
+
+
 def fault_for(error: Exception) -> End:
-    """How a failure of the stream or the mixer ends capture."""
+    """How a failure of the stream, the mixer or the disk ends capture."""
+    if is_disk_full(error):
+        return disk_full(f"the disk is full: {error}")
     if not isinstance(error, StreamLost):
         return End("error", "interrupted", f"capture failed: {error}")
     if error.kind == "stall":
@@ -80,12 +98,78 @@ def stalled(seconds: float) -> End:
     return End("stall", "no_frames", message, recoverable=True)
 
 
+def unexpected(error: Exception) -> End:
+    """How an error that nothing expects ends capture. Logs it with its trace."""
+    logger.error("capture failed unexpectedly", exc_info=error)
+    message = f"capture failed unexpectedly: {error!r}"
+    return End("error", "interrupted", message)
+
+
 def close_stream(stream: Stream) -> None:
     try:
         stream.close()
-    except (SourceError, OSError) as error:
+    except Exception as error:
         # Nothing depends on it any more; losing the take would help nobody.
-        logger.warning("the capture stream did not close cleanly: %s", error)
+        logger.warning(
+            "the capture stream did not close cleanly: %s",
+            error,
+            exc_info=not isinstance(error, SourceError | OSError),
+        )
+
+
+def hold_reserve(take_dir: Path, size: int) -> None:
+    """Take ``size`` bytes of disk space, to be freed when the disk is needed."""
+    descriptor = os.open(take_dir / RESERVE_FILE, os.O_WRONLY | os.O_CREAT, 0o666)
+    try:
+        os.posix_fallocate(descriptor, 0, size)
+    finally:
+        os.close(descriptor)
+
+
+def free_reserve(take_dir: Path) -> None:
+    """Remove the reserve, if there is one."""
+    try:
+        (take_dir / RESERVE_FILE).unlink(missing_ok=True)
+    except OSError as error:
+        # It only wastes space; the take matters more.
+        logger.warning("the disk reserve could not be removed: %s", error)
+
+
+@dataclass(frozen=True)
+class Space:
+    """What the checks of free disk space remember."""
+
+    checked_at: float | None = None
+    low: bool = False  # reported, and not back above the warning level since
+
+
+def check_space(
+    space: Space, take_dir: Path, deps: "Deps", limits: Limits, at_s: float
+) -> tuple[Space, tuple[Notice, ...], End | None]:
+    """Check free space if that is due; the End if too little is left to go on.
+
+    Low space is reported once until there is enough again. So is space that
+    cannot be checked, which does not end capture: a full disk fails the writes.
+    """
+    now = deps.now()
+    if space.checked_at is not None and now - space.checked_at < limits.disk_check_s:
+        return space, (), None
+    try:
+        free = deps.free_bytes(take_dir)
+    except OSError as error:
+        message = f"the free disk space could not be checked: {error}"
+    else:
+        left = f"{free // MIB} MiB of disk space is left"
+        if free < limits.disk_floor_bytes:
+            end = disk_full(f"only {left}; recording has ended")
+            return Space(now, True), (), end
+        if free >= limits.disk_warn_bytes:
+            return Space(now), (), None
+        message = (
+            f"only {left}; recording ends below {limits.disk_floor_bytes // MIB} MiB"
+        )
+    notices = () if space.low else (Notice("disk_low", at_s, message),)
+    return Space(now, True), notices, None
 
 
 def _holds(found: float, gain_db: float, limits: Limits) -> bool:

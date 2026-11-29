@@ -2,7 +2,7 @@
 
 The take may start anywhere on the tape. Silence and repeats only alert. After a
 disconnect, a stall or a moved stream the same player is waited for, and capture
-resumes into a new segment.
+resumes into a new segment. A full disk ends the take.
 """
 
 import contextlib
@@ -18,16 +18,22 @@ from spool.faults import (
     READ_TIMEOUT_S,
     Dropout,
     End,
+    Space,
     Watch,
     arm,
     busy,
+    check_space,
     check_stream,
     close_stream,
     fault_for,
     final_checks,
+    free_reserve,
+    hold_reserve,
+    is_disk_full,
     moved,
     open_failed,
     stalled,
+    unexpected,
     wait_for_player,
 )
 from spool.levels import peak_db, to_frames
@@ -47,7 +53,8 @@ STARTUP_END = End(
 )
 CAP_END = End("cap", "cap_reached", "the capture time limit was reached")
 # Ends that are not a fault: audio should have been arriving right up to them.
-STOP_ENDS = ("owner", "terminated", "cap", "startup_timeout")
+STOP_ENDS = ("owner", "terminated", "cap", "startup_timeout", "disk_full")
+EXIT_END = End("terminated", "interrupted", "the recording was terminated")
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +111,10 @@ class _Capture:
         self._accepted_at = 0.0  # when audio was last accepted
         self._first_audio_at: float | None = None
         self._unsynced = False  # a sync failed, so durability cannot be promised
-        self._sync_failure: str | None = None  # why a fault could not be recovered
+        self._sync_failure: str | None = None  # why the segment did not close
+        self._full: End | None = None  # set once a close or a save met a full disk
+        self._unsaved = False  # a failed save has been reported
+        self._space = Space()
 
     @property
     def _seconds(self) -> float:
@@ -113,14 +123,25 @@ class _Capture:
     def run(self, identity: Identity) -> TakeRecord:
         try:
             try:
-                end = self._capture(identity)
-            except SourceError as error:
-                end = self._fault(error)
-            except OSError as error:
-                end = End("error", "interrupted", f"capture failed: {error}")
+                end = self._attempt(identity)
+            except Exception as error:  # noqa: BLE001 - the take must still end
+                end = unexpected(error)
+            except BaseException:  # the process is being told to exit
+                self._finalise(EXIT_END)
+                raise
             return self._finalise(end)
         finally:
             self._release()
+
+    def _attempt(self, identity: Identity) -> End:
+        """Capture until something ends it, expected failures included."""
+        try:
+            hold_reserve(self._take_dir, self._limits.reserve_bytes)
+            return self._capture(identity)
+        except SourceError as error:
+            return self._fault(error)
+        except OSError as error:  # of the disk: a stop does not explain it away
+            return fault_for(error)
 
     def _capture(self, identity: Identity) -> End:
         """Record, through any faults the player returns from, until the end."""
@@ -178,7 +199,9 @@ class _Capture:
         if foreign:
             return moved("the audio stream moved away from the player")
         self._take_in(chunk, read_at, read_at - asked_at)
-        return self._deadline() or self._check_open() or self._stall(chunk)
+        end = self._deadline() or self._check_space() or self._check_open()
+        # A full disk that a save has met, in any of the above, comes first.
+        return self._full or end or self._stall(chunk)
 
     def _stop(self) -> End | None:
         reason = self._deps.stop_requested()
@@ -202,13 +225,14 @@ class _Capture:
         except OSError as error:
             # No resuming on a disk that fails, and a later sync that works does
             # not prove the audio is on it. Finishing tries again and reports.
-            logger.warning("the segment could not be closed: %s", error)
-            self._sync_failure = f"the segment could not be synced to disk: {error}"
+            self._close_failed(error)
             return replace(fault, recoverable=False)
         checks = self._end_checks()
         self._drop_stream()
         for notice in (*checks, Notice(fault.kind, self._seconds, fault.message)):
             self._note(notice)
+        if self._full:  # no waiting: nothing more could be stored
+            return End(fault.reason)
         since, length, _ = self._time_limit()
         reconnect_by = self._deps.now() + self._limits.reconnect_s
         overruns: list[int] = []  # of each reopened stream, as armed
@@ -309,9 +333,11 @@ class _Capture:
         try:
             self._writer.append(chunk)
         except UnsyncedError as error:
-            # The chunk is in the file, so capture goes on and it is not repeated.
-            if not self._unsynced:
-                self._unsynced = True
+            # The chunk is in the file, so it is never appended again.
+            reported, self._unsynced = self._unsynced, True
+            if is_disk_full(error):
+                raise
+            if not reported:
                 message = (
                     f"audio could not be synced to disk ({error}); recording goes "
                     "on, but this take will not be marked complete"
@@ -335,6 +361,15 @@ class _Capture:
     def _deadline(self) -> End | None:
         since, length, end = self._time_limit()
         return end if self._deps.now() - since >= length else None
+
+    def _check_space(self) -> End | None:
+        """Check the free disk space, if that is due."""
+        self._space, notices, end = check_space(
+            self._space, self._take_dir, self._deps, self._limits, self._seconds
+        )
+        for notice in notices:
+            self._note(notice)
+        return end
 
     def _check_open(self) -> End | None:
         """Check overruns and gain, if that is due."""
@@ -377,11 +412,33 @@ class _Capture:
         return (*found, *dropout.ended(self._limits, self._seconds, stopped))
 
     def _note(self, notice: Notice) -> None:
+        """Keep a notice, save it and send it.
+
+        A save that fails with an OSError loses nothing: the notice stays in the
+        record, for the next save.
+        """
         self._record = add_notice(self._record, notice)
+        failure = None
         try:
             self._deps.save(self._take_dir, self._record)
+        except OSError as error:
+            failure = error
         finally:
             _tell(self._deps.notify, notice)  # also when it could not be saved
+        if failure is not None:
+            self._save_failed(failure)
+
+    def _save_failed(self, error: OSError) -> None:
+        """A full disk ends the take; anything else is reported, once."""
+        logger.warning("the take record could not be saved: %s", error)
+        if is_disk_full(error):
+            self._full = fault_for(error)
+        elif not self._unsaved:
+            self._unsaved = True
+            message = f"the take record could not be saved ({error}); recording goes on"
+            notice = Notice("interrupted", self._seconds, message)
+            self._record = add_notice(self._record, notice)  # saved by a later save
+            _tell(self._deps.notify, notice)
 
     def _close_segment(self) -> None:
         """Make the segment durable and record its length."""
@@ -393,36 +450,96 @@ class _Capture:
         segments = (*earlier, replace(last, frames=frames))
         self._record = replace(self._record, segments=segments)
 
+    def _close_failed(self, error: OSError) -> None:
+        """Remember a failed close: the take can no longer end complete."""
+        logger.warning("the segment could not be closed: %s", error)
+        self._sync_failure = f"the segment could not be synced to disk: {error}"
+        if is_disk_full(error):
+            self._full = fault_for(error)
+
+    def _finish_audio(self) -> bool:
+        """Close the segment, trying twice; False if it stays unfinished."""
+        for _ in range(2):
+            try:
+                self._close_segment()
+            except OSError as error:
+                self._close_failed(error)
+            else:
+                return True
+        return False
+
     def _finished(self, reason: str) -> TakeRecord:
         done = finish(self._record, reason)
         has_audio = any(segment.frames for segment in done.segments)
-        if has_audio and not self._unsynced:
+        failed = self._unsynced or self._sync_failure or self._full
+        if has_audio and not failed:
             return done
         return replace(done, status="interrupted")
 
+    def _final_notices(
+        self, end: End, checks: tuple[Notice, ...]
+    ) -> tuple[Notice, ...]:
+        """The checks at the end, then what is to be said of how it came."""
+        said = [] if end.kind is None else [(end.kind, end.message)]
+        if self._full and "disk_full" not in (end.reason, end.kind):
+            said.append((self._full.kind, self._full.message))
+        if self._sync_failure:
+            said.append(("interrupted", f"{self._sync_failure}; recording has ended"))
+        return (*checks, *(Notice(kind, self._seconds, text) for kind, text in said))
+
     def _finalise(self, end: End) -> TakeRecord:
         """Close the audio, then save how the take ended."""
-        unfinished = None
+        free_reserve(self._take_dir)  # its room is for finishing and saving
+        finished = self._finish_audio()
         try:
-            self._close_segment()
-        except OSError as error:
-            unfinished = f"the audio could not be finished on disk: {error}"
-        notices = list(self._end_checks(end.reason in STOP_ENDS))
-        if end.kind is not None:
-            notices.append(Notice(end.kind, self._seconds, end.message))
-        if failure := self._sync_failure or unfinished:
-            message = f"{failure}; recording has ended"
-            notices.append(Notice("interrupted", self._seconds, message))
+            checks = self._end_checks(end.reason in STOP_ENDS)
+        except Exception as error:  # noqa: BLE001 - the take must still end
+            end, checks = unexpected(error), ()
+        notices = self._final_notices(end, checks)
         # Left as "recording" if unfinished, so that the next start recovers it.
-        record = self._record if unfinished else self._finished(end.reason)
+        record = self._finished(end.reason) if finished else self._record
         for notice in notices:
             record = add_notice(record, notice)
         try:
             self._deps.save(self._take_dir, record)
-        finally:
-            for notice in notices:
-                _tell(self._deps.notify, notice)
+        except Exception as error:  # noqa: BLE001 - whatever it is, try again
+            self._announce(notices)
+            return self._save_again(record, error)
+        self._announce(notices)
         return record
+
+    def _save_again(self, record: TakeRecord, error: Exception) -> TakeRecord:
+        """Save once more a final record that could not be saved.
+
+        It no longer says complete. If it cannot be saved now either, that is
+        alerted and raised, and the take stays on disk as last saved.
+        """
+        logger.warning("the take record could not be saved: %s", error)
+        kind = "disk_full" if is_disk_full(error) else "interrupted"
+        message = f"the take record could not be saved at first: {error}"
+        notice = Notice(kind, self._seconds, message)
+        if record.status == "complete":
+            record = replace(record, status="interrupted")
+        record = add_notice(record, notice)
+        try:
+            self._deps.save(self._take_dir, record)
+        except Exception as again:
+            message = (
+                f"the take could not be saved ({again}); its audio is kept and "
+                "will be recovered at the next start"
+            )
+            self._announce((notice, Notice("interrupted", self._seconds, message)))
+            raise
+        self._announce((notice,))
+        return record
+
+    def _announce(self, notices: tuple[Notice, ...]) -> None:
+        """Send the notices of a take's end; nothing may stop it ending."""
+        for notice in notices:
+            try:
+                _tell(self._deps.notify, notice)
+            except Exception:
+                logger.exception("a notice could not be sent: %s", notice.message)
 
     def _drop_stream(self) -> None:
         stream, self._stream = self._stream, None
@@ -430,7 +547,8 @@ class _Capture:
             close_stream(stream)
 
     def _release(self) -> None:
-        """Let go of the file and the stream, however the take ended."""
+        """Let go of the reserve, the file and the stream, however it ended."""
+        free_reserve(self._take_dir)
         if self._writer is not None:
             try:
                 self._writer.close()  # does nothing if already closed
@@ -459,8 +577,19 @@ def run_take(
     interrupted for the fault's reason. A player that is busy at the first open is
     refused at once.
 
+    ``limits.reserve_bytes`` of disk space are held in the take's folder and
+    freed to finish it. The take ends for ``disk_full`` when less than
+    ``limits.disk_floor_bytes`` are free, or when capture meets ENOSPC. A full
+    disk met while a fault is being handled leaves the fault's reason.
+
     The take is ``complete`` only if it has audio, that audio is durably on disk,
-    and the owner or the cap ended it. It stays ``recording``, for recovery, if
-    its segment cannot be finished. An OSError from the last save is raised.
+    the owner or the cap ended it, and neither a full disk nor a failed final
+    save came in the way. It stays ``recording``, for recovery, if its segment
+    cannot be finished.
+
+    An unexpected exception ends the take for ``error``; it is logged, not raised.
+    A KeyboardInterrupt or SystemExit is raised after the take is finished as
+    ``terminated``. If the final record cannot be saved even on a second try,
+    that error is raised and the take stays on disk as last saved, for recovery.
     """
     return _Capture(take_dir, record, cap_s, deps, limits, repeat).run(identity)

@@ -519,7 +519,7 @@ def test_failed_write_ends_the_take_and_keeps_audio(tmp_path):
 
     def write(descriptor, content):
         if clock() > 0.5:
-            raise OSError(errno.ENOSPC, "full")
+            raise OSError(errno.EIO, "write failed")
         return os.write(descriptor, content)
 
     audio = tone(-12, 2.0)
@@ -559,7 +559,7 @@ def test_unfinished_segment_leaves_the_take_for_recovery(tmp_path):
     assert_saved(take_dir, record)
 
 
-def test_unexpected_error_closes_segment_and_stream(tmp_path):
+def test_unexpected_error_ends_the_take_with_an_alert(tmp_path, caplog):
     clock = FakeClock()
     audio = tone(-12, 0.5)
     player = FakePlayer([Audio(audio), Stall(1.0)], clock)
@@ -567,13 +567,73 @@ def test_unexpected_error_closes_segment_and_stream(tmp_path):
     def show(*_):
         raise RuntimeError("a bug")
 
-    with pytest.raises(RuntimeError):
-        harness(tmp_path, [], clock=clock, player=player, show=show)
+    record, notices, take_dir = harness(
+        tmp_path, [], clock=clock, player=player, show=show
+    )
+    assert (record.status, record.stop_reason) == ("interrupted", "error")
+    assert kinds(notices) == ["interrupted"] and "a bug" in notices[0].message
+    assert "a bug" in caplog.text and "Traceback" in caplog.text
+    assert recorded(take_dir) == audio[: len(audio) // 2]
+    assert record.segments[0].frames == RATE // 4
+    assert player.streams[0].closed and not (take_dir / ".reserve").exists()
+    assert_saved(take_dir, record)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(1)])
+def test_an_exit_during_capture_finishes_the_take_and_goes_on(tmp_path, error):
+    clock = FakeClock()
+    player = FakePlayer([Audio(tone(-12, 0.5)), error, Stall(1.0)], clock)
+    with pytest.raises(type(error)):
+        harness(tmp_path, [], clock=clock, player=player)
     take_dir = tmp_path / "002" / "takes" / "01"
-    assert load_take(take_dir).status == "recording"
-    header = (take_dir / "seg-001.wav").read_bytes()[40:HEADER_BYTES]
-    assert int.from_bytes(header, "little") == len(audio) // 2
-    assert player.streams[0].closed
+    record = load_take(take_dir)
+    assert (record.status, record.stop_reason) == ("interrupted", "terminated")
+    assert record.segments[0].frames == RATE // 2
+    assert player.streams[0].closed and not (take_dir / ".reserve").exists()
+
+
+class BrokenCountStream(FakeStream):
+    """Its overrun count fails once capture has read from it."""
+
+    def overruns(self):
+        if self._player.clock() > 0:
+            raise RuntimeError("a broken count")
+        return 0
+
+
+class BrokenCountPlayer(FakePlayer):
+    def open(self, identity):
+        return BrokenCountStream(self)
+
+
+@pytest.mark.parametrize("script", [[], [Lost(), Stall(1.0)]])
+def test_unexpected_error_in_the_end_checks_ends_the_take(tmp_path, script):
+    clock = FakeClock()
+    player = BrokenCountPlayer([Audio(tone(-12, 0.5)), *script], clock)
+    record, notices, take_dir = harness(tmp_path, [], clock=clock, player=player)
+    assert (record.status, record.stop_reason) == ("interrupted", "error")
+    assert kinds(notices) == ["interrupted"]
+    assert "a broken count" in notices[0].message
+    assert record.segments[0].frames == RATE // 2
+    assert_saved(take_dir, record)
+
+
+def test_a_notifier_that_breaks_never_escapes_the_take(tmp_path, caplog):
+    def notify(notice):
+        raise RuntimeError("no notifier")
+
+    record, _, take_dir = harness(tmp_path, [Audio(tone(0, 1.0))], notify=notify)
+    assert (record.status, record.stop_reason) == ("interrupted", "error")
+    assert "no notifier" in caplog.text
+    assert_saved(take_dir, record)
+
+
+def test_an_unexpected_close_error_does_not_lose_the_result(tmp_path, caplog):
+    clock = FakeClock()
+    error = RuntimeError("odd close")
+    player = FakePlayer([Audio(tone(-12, 0.5))], clock, close_error=error)
+    record, _, _ = harness(tmp_path, [], clock=clock, player=player)
+    assert record.status == "complete" and "odd close" in caplog.text
 
 
 def test_failing_stream_close_does_not_lose_the_result(tmp_path, caplog):
