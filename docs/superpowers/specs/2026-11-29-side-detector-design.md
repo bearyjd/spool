@@ -58,7 +58,9 @@ complete. A whole file whose header holds a placeholder length gets the same
 warning.
 
 Errors ffmpeg reports while still succeeding become warnings. The report gives
-the analysed duration, to the nearest 0.25 s block.
+the analysed duration, to the nearest 0.25 s block. The command prints the
+warnings and `analyse` returns them; `detect_sides`, which returns only the
+candidates, issues each as a Python warning.
 
 ## Method
 ffmpeg high-passes at 20 Hz and reports RMS and peak per channel for each

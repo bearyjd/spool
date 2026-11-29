@@ -11,6 +11,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from warnings import warn
 
 from spool.envelope import BLOCK_SECONDS, Block, SideDetectorError, iter_blocks
 from spool.scoring import (
@@ -173,8 +174,15 @@ def analyse(path: str | Path, tape_minutes: float | None = None) -> Analysis:
 def detect_sides(
     path: str | Path, tape_minutes: float | None = None
 ) -> tuple[Candidate, ...]:
-    """Propose the side switches in a WAV capture."""
-    return analyse(path, tape_minutes).candidates
+    """Propose the side switches in a WAV capture.
+
+    Doubts about the result are issued as Python warnings; ``analyse`` returns
+    them instead.
+    """
+    analysis = analyse(path, tape_minutes)
+    for message in analysis.warnings:
+        warn(message, stacklevel=2)
+    return analysis.candidates
 
 
 def _describe(rank: int, candidate: Candidate) -> str:
