@@ -33,6 +33,13 @@ def test_defaults():
         "live_db": -45.0,
         "dead_s": 10.0,
         "zeros_s": 1.0,
+        "block_s": 0.25,
+        "highpass_hz": 20.0,
+        "silence_fraction": 0.90,
+        "flat_run": 8,
+        "flat_runs": 3,
+        "flat_peak_db": -12.0,
+        "flat_window_s": 1.0,
     }
 
 

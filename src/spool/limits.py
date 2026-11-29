@@ -34,6 +34,13 @@ class Limits:
     live_db: float = -45.0
     dead_s: float = 10.0
     zeros_s: float = 1.0
+    block_s: float = 0.25  # the monitor measures audio in blocks of this length
+    highpass_hz: float = 20.0  # removes a DC offset before levels are measured
+    silence_fraction: float = 0.90  # quiet blocks within silence_s
+    flat_run: int = 8  # identical samples that make a flat top
+    flat_runs: int = 3  # flat tops within flat_window_s that mean clipping
+    flat_peak_db: float = -12.0  # flat stretches below this level are ignored
+    flat_window_s: float = 1.0
 
 
 def cap_seconds(tape_minutes: int | None) -> float:
