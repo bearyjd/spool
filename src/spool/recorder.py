@@ -30,7 +30,7 @@ from spool.faults import (
     wait_for_player,
 )
 from spool.levels import peak_db, to_frames
-from spool.limits import RATE, Limits
+from spool.limits import BYTES_PER_FRAME, RATE, Limits
 from spool.monitor import Monitor
 from spool.notice import Notice
 from spool.repeat import RepeatDetector, RepeatParams
@@ -45,6 +45,8 @@ STARTUP_END = End(
     "no audio arrived before the startup deadline",
 )
 CAP_END = End("cap", "cap_reached", "the capture time limit was reached")
+# Ends that are not a fault: audio should have been arriving right up to them.
+STOP_ENDS = ("owner", "terminated", "cap", "startup_timeout")
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +245,7 @@ class _Capture:
         if self._first_audio_at is None and self._deps.play_confirmed():
             self._monitor.confirm_play()
         if chunk and self._writer is None:
-            self._open_segment(read_at)
+            self._open_segment(read_at - len(chunk) / BYTES_PER_FRAME / RATE)
         if self._writer is not None:
             self._append(chunk)  # even when empty: a due sync still happens
         frames = to_frames(chunk)
@@ -273,10 +275,12 @@ class _Capture:
         for notice in notices:
             self._note(notice)
 
-    def _open_segment(self, read_at: float) -> None:
+    def _open_segment(self, audio_from: float) -> None:
+        """Start a segment whose first audio was captured from ``audio_from`` on."""
         earlier = self._record.segments
         name = segment_name(len(earlier) + 1)
-        gap = read_at - self._accepted_at if earlier else 0.0
+        # The missing stretch. Late reads can make it seem less than nothing.
+        gap = max(0.0, audio_from - self._accepted_at) if earlier else 0.0
         self._writer = WavWriter(
             self._take_dir / name,
             self._deps.now,
@@ -344,7 +348,7 @@ class _Capture:
             return None
         return stalled(self._limits.stall_s)
 
-    def _end_checks(self) -> tuple[Notice, ...]:
+    def _end_checks(self, stopped_at: float | None = None) -> tuple[Notice, ...]:
         """The checks due at a segment's end, made once for each segment."""
         dropout, self._dropout = self._dropout, None
         if dropout is None:  # no segment is open
@@ -357,7 +361,7 @@ class _Capture:
             self._limits,
             self._seconds,
         )
-        return (*found, *dropout.ended(self._limits, self._seconds))
+        return (*found, *dropout.ended(self._limits, self._seconds, stopped_at))
 
     def _note(self, notice: Notice) -> None:
         self._record = add_notice(self._record, notice)
@@ -385,12 +389,14 @@ class _Capture:
 
     def _finalise(self, end: End) -> TakeRecord:
         """Close the audio, then save how the take ended."""
+        # Read first: closing the segment takes time in which nothing is read.
+        stopped_at = self._deps.now() if end.reason in STOP_ENDS else None
         failure = None
         try:
             self._close_segment()
         except OSError as error:
             failure = f"the audio could not be finished on disk: {error}"
-        notices = list(self._end_checks())
+        notices = list(self._end_checks(stopped_at))
         if end.kind is not None:
             notices.append(Notice(end.kind, self._seconds, end.message))
         if failure is None:

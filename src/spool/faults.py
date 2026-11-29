@@ -283,15 +283,13 @@ def final_checks(
 class Dropout:
     """One segment's accepted audio against the clock, to find silent loss.
 
-    Time runs from the first accepted bytes to the latest ones, so a stall or an
-    outage after them is not counted. ``frames`` are those accepted after the
-    first bytes.
+    Time runs from the first accepted bytes. ``frames`` are those accepted after
+    them.
     """
 
     started_at: float
     latest_at: float
     frames: int = 0
-    short_since: float | None = None  # when the audio fell too far behind
     reported: bool = False
 
     def _shortfall(self, limits: Limits) -> float | None:
@@ -301,31 +299,30 @@ class Dropout:
         drift = elapsed * limits.dropout_tolerance_ppm / 1e6
         return missing if missing > limits.dropout_jitter_s + drift else None
 
-    def _notices(self, missing: float, at_s: float) -> tuple[Notice, ...]:
+    def _report(
+        self, limits: Limits, at_s: float
+    ) -> tuple["Dropout", tuple[Notice, ...]]:
+        missing = self._shortfall(limits)
+        if self.reported or missing is None:
+            return self, ()
         message = f"about {missing:.1f} s of audio is missing; it may have been lost"
-        return (Notice("dropout", at_s, message),)
+        return replace(self, reported=True), (Notice("dropout", at_s, message),)
 
     def accept(
         self, now: float, frames: int, limits: Limits, at_s: float
     ) -> tuple["Dropout", tuple[Notice, ...]]:
-        """The state after more audio, and a notice if loss is now evident.
-
-        Audio that is only late catches up quickly, so during capture it must
-        stay short for ``dropout_jitter_s`` before it is reported.
-        """
+        """The state after more audio, and the notice if loss now shows."""
         seen = replace(self, latest_at=now, frames=self.frames + frames)
-        missing = seen._shortfall(limits)
-        if missing is None:
-            return replace(seen, short_since=None), ()
-        since = now if self.short_since is None else self.short_since
-        seen = replace(seen, short_since=since)
-        if self.reported or now - since < limits.dropout_jitter_s:
-            return seen, ()
-        return replace(seen, reported=True), seen._notices(missing, at_s)
+        return seen._report(limits, at_s)
 
-    def ended(self, limits: Limits, at_s: float) -> tuple[Notice, ...]:
-        """The notice due at the segment's end, if loss was not reported before."""
-        missing = self._shortfall(limits)
-        if self.reported or missing is None:
-            return ()
-        return self._notices(missing, at_s)
+    def ended(
+        self, limits: Limits, at_s: float, stopped_at: float | None = None
+    ) -> tuple[Notice, ...]:
+        """The notice due at the segment's end, if loss was not reported before.
+
+        ``stopped_at`` is when a stop or a time limit ended capture. Without it
+        a fault did, and the time since the latest audio is part of that fault,
+        which has its own alert.
+        """
+        until = self.latest_at if stopped_at is None else stopped_at
+        return replace(self, latest_at=until)._report(limits, at_s)[1]

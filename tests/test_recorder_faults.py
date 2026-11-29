@@ -73,8 +73,7 @@ def test_player_returning_resumes_new_segment(tmp_path):
     assert segment_audio(take_dir, 1) == FIRST
     assert segment_audio(take_dir, 2) == SECOND
     assert [segment.frames for segment in record.segments] == [frames(FIRST)] * 2
-    # The outage and the first new chunk's own length.
-    assert record.segments[1].gap_before_s == pytest.approx(3.25)
+    assert record.segments[1].gap_before_s == pytest.approx(3.0)  # the outage
     assert kinds(notices) == ["disconnected", "resumed"]
     assert [notice.at_s for notice in notices] == [0.5, 0.5]
     assert record.flags == ("gap",) and load_take(take_dir) == record
@@ -142,7 +141,7 @@ def test_stall_alerts_after_deadline_and_recovers(tmp_path):
     assert at[0][1] == pytest.approx(0.5 + 2.0)  # the stall deadline
     assert segment_audio(take_dir, 1) == FIRST
     assert segment_audio(take_dir, 2) == SECOND
-    assert record.segments[1].gap_before_s == pytest.approx(2.75)
+    assert record.segments[1].gap_before_s == pytest.approx(2.5)  # the stall
     assert record.flags == ("gap",)
 
 
@@ -519,13 +518,14 @@ def test_silent_loss_alerts_once_and_flags(tmp_path):
     record, notices, take_dir = run(tmp_path, script, limits=TIGHT)
     assert (record.status, record.stop_reason) == ("complete", "owner")
     assert kinds(notices) == ["dropout"] and record.flags == ("possible_dropout",)
-    assert 1.0 < notices[0].at_s < 4.0  # during capture
+    assert notices[0].at_s == 1.25  # with the first audio after the loss
     assert segment_audio(take_dir, 1) == first + rest
 
 
 def test_silent_loss_is_found_at_segment_end(tmp_path):
-    script = [Audio(FIRST), Stall(1.5), Audio(tone(-12, 0.25))]
-    record, notices, _ = run(tmp_path, script, limits=TIGHT)
+    # Nothing more arrives, and the stop comes before the stall deadline.
+    record, notices, _ = run(tmp_path, [Audio(FIRST), Stall(1.5)], limits=TIGHT)
+    assert (record.status, record.stop_reason) == ("complete", "owner")
     assert kinds(notices) == ["dropout"] and record.flags == ("possible_dropout",)
 
 
@@ -538,9 +538,10 @@ def test_drift_within_tolerance_is_not_a_dropout(tmp_path):
 
 
 def test_late_but_complete_audio_is_not_a_dropout(tmp_path):
+    # A slow pass, shorter than the delay that is tolerated.
     held_up = tone(-12, 1.5)
     script = [Audio(FIRST), Stall(1.5), Late(held_up), Audio(tone(-12, 2.0))]
-    record, notices, _ = run(tmp_path, script, limits=TIGHT)
+    record, notices, _ = run(tmp_path, script, limits=Limits())
     assert notices == [] and record.flags == ()
     assert record.segments[0].frames == 4 * RATE
 
@@ -579,6 +580,14 @@ def test_unsynced_audio_still_bars_completion_after_a_resume(tmp_path):
     )
     assert (record.status, record.stop_reason) == ("interrupted", "owner")
     assert len(record.segments) == 2
+
+
+def test_a_gap_is_never_negative(tmp_path):
+    # Back at once, with a first chunk that no time has passed for.
+    script = [Audio(FIRST), Lost(), Late(SECOND)]
+    record, _, take_dir = run(tmp_path, script)
+    assert record.segments[1].gap_before_s == 0.0
+    assert load_take(take_dir) == record
 
 
 def test_a_segment_that_cannot_be_closed_on_a_fault_is_not_resumed(tmp_path):
