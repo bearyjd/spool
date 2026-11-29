@@ -154,6 +154,10 @@ def break_card(patch):
     patch.setattr(os, "fsync", no_space)
 
 
+def break_card_folder_sync(patch):
+    patch.setattr("spool.card.fsync_dir", no_space)
+
+
 def break_takes(patch):
     real_mkdir = Path.mkdir
 
@@ -175,7 +179,14 @@ def break_state_after_replace(patch):
 
 
 @pytest.mark.parametrize(
-    "broken", [break_card, break_takes, break_state, break_state_after_replace]
+    "broken",
+    [
+        break_card,
+        break_card_folder_sync,
+        break_takes,
+        break_state,
+        break_state_after_replace,
+    ],
 )
 def test_new_failed_write_leaves_no_folder(library, monkeypatch, capsys, broken):
     answers(monkeypatch, "label\ny\n")
@@ -186,13 +197,14 @@ def test_new_failed_write_leaves_no_folder(library, monkeypatch, capsys, broken)
     assert_number_is_free_again(library, monkeypatch)
 
 
-def test_new_interrupted_while_writing_leaves_no_folder(library, monkeypatch):
+@pytest.mark.parametrize("step", ["os.replace", "spool.card.fsync_dir"])
+def test_new_interrupted_while_writing_leaves_no_folder(library, monkeypatch, step):
     def interrupt(*_args):
         raise KeyboardInterrupt
 
     answers(monkeypatch, "label\ny\n")
     with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", interrupt)
+        patch.setattr(step, interrupt)
         assert main(["new", "002"]) == 130
     assert_number_is_free_again(library, monkeypatch)
 
@@ -208,6 +220,17 @@ def test_new_cleanup_keeps_a_file_it_did_not_create(library, monkeypatch, capsys
     assert snapshot(library / "002") == {"other": b"theirs"}
     err = capsys.readouterr().err
     assert "No space left" in err and "could not remove" in err
+
+
+def test_new_cleanup_keeps_a_state_file_it_did_not_create(library, monkeypatch):
+    def intrude(_source, target):
+        Path(target).write_text("theirs")
+        no_space()
+
+    monkeypatch.setattr(os, "replace", intrude)
+    answers(monkeypatch, "label\ny\n")
+    assert main(["new", "002"]) == 1
+    assert snapshot(library / "002") == {"state": b"theirs"}
 
 
 def test_new_cleanup_keeps_a_card_it_did_not_create(library, monkeypatch):

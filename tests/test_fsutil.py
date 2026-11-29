@@ -37,6 +37,23 @@ def test_write_json_syncs_file_before_replace_and_folder_after(tmp_path, monkeyp
     assert events == ["file", "replace", "folder"]
 
 
+def test_on_replace_is_called_only_once_the_content_is_in_place(tmp_path, monkeypatch):
+    path = tmp_path / "state"
+    seen = []
+
+    def fail(*_args):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError, match="No space left"):
+            write_json(path, {"version": 1}, on_replace=lambda: seen.append("early"))
+    monkeypatch.setattr("spool.fsutil.fsync_dir", fail)
+    with pytest.raises(OSError, match="No space left"):
+        write_json(path, {"version": 1}, on_replace=lambda: seen.append(read_json(path)))
+    assert seen == [{"version": 1}]
+
+
 @pytest.mark.parametrize("failing", ["fsync", "replace"])
 def test_failed_write_leaves_no_temp_file_and_keeps_the_old_one(
     tmp_path, monkeypatch, failing

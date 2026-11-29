@@ -83,10 +83,10 @@ def save_new(path: Path, card: Card) -> None:
             file.write(content)
             file.flush()
             os.fsync(file.fileno())
+        fsync_dir(path.parent)
     except BaseException:
         path.unlink(missing_ok=True)  # only ever the file created just above
         raise
-    fsync_dir(path.parent)
 
 
 def load_card(path: Path) -> Card:

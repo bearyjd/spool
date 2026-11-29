@@ -55,14 +55,18 @@ def _create_tape(folder: Path, card: Card) -> None:
     folder.parent.mkdir(parents=True, exist_ok=True)
     folder.mkdir()  # fails if the folder appeared during the prompts
     made: tuple[Path, ...] = ()  # only what this run creates may be removed
+
+    def record(path: Path) -> None:
+        nonlocal made
+        made = (*made, path)
+
     try:
         save_new(card_file, card)
-        made = (card_file,)
+        record(card_file)
         takes.mkdir()
-        # The state file may exist even if writing it fails, so it is listed first.
-        made = (*made, takes, state)
+        record(takes)
         # Written last: the state file is what makes the folder a tape.
-        write_json(state, {"version": STATE_VERSION})
+        write_json(state, {"version": STATE_VERSION}, lambda: record(state))
     except BaseException:
         _remove_made(folder, made)
         raise

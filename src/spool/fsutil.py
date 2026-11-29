@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -15,8 +16,14 @@ def fsync_dir(path: Path) -> None:
         os.close(descriptor)
 
 
-def write_json(path: Path, data: dict) -> None:
-    """Replace ``path`` as a whole: readers see the old content or the new."""
+def write_json(
+    path: Path, data: dict, on_replace: Callable[[], object] = lambda: None
+) -> None:
+    """Replace ``path`` as a whole: readers see the old content or the new.
+
+    ``on_replace`` runs once the new content is in place, so a caller knows it
+    is there even if syncing the folder then fails.
+    """
     content = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     descriptor, name = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
@@ -31,6 +38,7 @@ def write_json(path: Path, data: dict) -> None:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+    on_replace()
     fsync_dir(path.parent)
 
 

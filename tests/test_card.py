@@ -64,6 +64,16 @@ def test_failed_save_leaves_no_partial_card(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_failed_folder_sync_leaves_no_card(tmp_path, monkeypatch):
+    def fail(_path):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("spool.card.fsync_dir", fail)
+    with pytest.raises(OSError, match="No space left"):
+        save_new(tmp_path / "card.toml", Card("002", "x"))
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_unencodable_text_creates_no_card(tmp_path):
     with pytest.raises(ValueError):
         save_new(tmp_path / "card.toml", Card("002", "bad \udcff"))
