@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from spool.card import Card, save_new
+from spool.card import Card, encode_card, save_new
 from spool.fsutil import fsync_dir, write_json
 from spool.library import STATE_FILE, LibraryError, is_spool_tape, tape_dir
 from spool.settings import CONFIG_FILE, Settings, load_settings
@@ -33,13 +33,39 @@ def _refuse_taken(entry: Path, number: str) -> None:
     raise LibraryError(f"{entry} exists and is not a Spool tape; nothing changed")
 
 
+def _remove_made(folder: Path, made: tuple[Path, ...]) -> None:
+    """Undo a failed creation: newest first, and never a folder holding anything."""
+    for path in (*reversed(made), folder):
+        try:
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            print(
+                f"warning: left {folder} behind, could not remove {path}: {error}",
+                file=sys.stderr,
+            )
+            return
+
+
 def _create_tape(folder: Path, card: Card) -> None:
+    card_file, takes, state = (folder / n for n in ("card.toml", "takes", STATE_FILE))
+    encode_card(card_file, card)  # a card that cannot be saved creates nothing
     folder.parent.mkdir(parents=True, exist_ok=True)
     folder.mkdir()  # fails if the folder appeared during the prompts
-    save_new(folder / "card.toml", card)
-    (folder / "takes").mkdir()
-    # Written last: the state file is what makes the folder a tape.
-    write_json(folder / STATE_FILE, {"version": STATE_VERSION})
+    made: tuple[Path, ...] = ()  # only what this run creates may be removed
+    try:
+        save_new(card_file, card)
+        made = (card_file,)
+        takes.mkdir()
+        # The state file may exist even if writing it fails, so it is listed first.
+        made = (*made, takes, state)
+        # Written last: the state file is what makes the folder a tape.
+        write_json(state, {"version": STATE_VERSION})
+    except BaseException:
+        _remove_made(folder, made)
+        raise
     fsync_dir(folder.parent)
 
 

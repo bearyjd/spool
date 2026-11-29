@@ -65,10 +65,18 @@ def _render(card: Card) -> str:
     )
 
 
+def encode_card(path: Path, card: Card) -> bytes:
+    """The bytes of a valid card. Writes nothing; errors name ``path``."""
+    _check(path, asdict(card))
+    try:
+        return _render(card).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{path}: text that is not valid UTF-8: {error}") from error
+
+
 def save_new(path: Path, card: Card) -> None:
     """Create the card durably. An existing file is never overwritten."""
-    _check(path, asdict(card))
-    content = _render(card).encode("utf-8")
+    content = encode_card(path, card)
     file = path.open("xb")
     try:
         with file:

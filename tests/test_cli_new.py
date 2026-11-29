@@ -2,9 +2,11 @@ import io
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
+from spool import cli, fsutil
 from spool.card import Card, load_card
 from spool.cli import main
 
@@ -127,15 +129,98 @@ def test_new_interrupted_at_a_prompt_creates_nothing(library, monkeypatch):
     assert not library.exists()
 
 
-def test_new_reports_a_failed_write(library, monkeypatch, capsys):
-    def fail(_fd):
-        raise OSError(28, "No space left on device")
+def assert_number_is_free_again(library, monkeypatch):
+    assert not os.path.lexists(library / "002")
+    answers(monkeypatch, "label\ny\n")
+    assert main(["new", "002"]) == 0
+    assert (library / "002" / "state").is_file()
 
-    monkeypatch.setattr(os, "fsync", fail)
+
+def test_new_with_unencodable_label_leaves_nothing(library, monkeypatch, capsys):
+    # What input() returns for undecodable bytes under surrogateescape.
+    answers(monkeypatch, "bad \udcff\ny\n")
+    assert main(["new", "002"]) == 1
+    assert not library.exists()
+    err = capsys.readouterr().err
+    assert "error:" in err and "card.toml" in err
+    assert_number_is_free_again(library, monkeypatch)
+
+
+def no_space(*_args, **_kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def break_card(patch):
+    patch.setattr(os, "fsync", no_space)
+
+
+def break_takes(patch):
+    real_mkdir = Path.mkdir
+
+    def mkdir(path, *args, **kwargs):
+        if path.name == "takes":
+            no_space()
+        real_mkdir(path, *args, **kwargs)
+
+    patch.setattr(Path, "mkdir", mkdir)
+
+
+def break_state(patch):
+    patch.setattr(os, "replace", no_space)
+
+
+def break_state_after_replace(patch):
+    # Only write_json uses this name, so the card is still saved.
+    patch.setattr(fsutil, "fsync_dir", no_space)
+
+
+@pytest.mark.parametrize(
+    "broken", [break_card, break_takes, break_state, break_state_after_replace]
+)
+def test_new_failed_write_leaves_no_folder(library, monkeypatch, capsys, broken):
+    answers(monkeypatch, "label\ny\n")
+    with monkeypatch.context() as patch:
+        broken(patch)
+        assert main(["new", "002"]) == 1
+    assert "No space left" in capsys.readouterr().err
+    assert_number_is_free_again(library, monkeypatch)
+
+
+def test_new_interrupted_while_writing_leaves_no_folder(library, monkeypatch):
+    def interrupt(*_args):
+        raise KeyboardInterrupt
+
+    answers(monkeypatch, "label\ny\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        assert main(["new", "002"]) == 130
+    assert_number_is_free_again(library, monkeypatch)
+
+
+def test_new_cleanup_keeps_a_file_it_did_not_create(library, monkeypatch, capsys):
+    def intrude(*_args):
+        (library / "002" / "other").write_text("theirs")
+        no_space()
+
+    monkeypatch.setattr(os, "replace", intrude)
     answers(monkeypatch, "label\ny\n")
     assert main(["new", "002"]) == 1
-    assert "No space left" in capsys.readouterr().err
-    assert not (library / "002" / "state").exists()
+    assert snapshot(library / "002") == {"other": b"theirs"}
+    err = capsys.readouterr().err
+    assert "No space left" in err and "could not remove" in err
+
+
+def test_new_cleanup_keeps_a_card_it_did_not_create(library, monkeypatch):
+    real_save = cli.save_new
+
+    def save_after_someone_else(path, card):
+        path.write_text("theirs")
+        real_save(path, card)
+
+    monkeypatch.setattr(cli, "save_new", save_after_someone_else)
+    answers(monkeypatch, "label\ny\n")
+    assert main(["new", "002"]) == 1
+    assert snapshot(library / "002") == {"card.toml": b"theirs"}
 
 
 def test_new_reports_a_broken_config(library, tmp_path, capsys):
