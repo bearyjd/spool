@@ -1,7 +1,6 @@
 # Spool: cassette recording workflow (design)
 
-Date: 2026-11-29. Status: draft, awaiting approval.
-Lines marked **(proposed)** are defaults the owner has not confirmed.
+Date: 2026-11-29. Status: approved.
 
 ## Intent
 A family has about 50 cassette tapes. Some accompany 35mm slides and will become
@@ -22,7 +21,7 @@ hands-on time as possible. One person does all recording.
 - Publishing to any archive or website. How tapes join the family repository is
   undecided; Spool only has to keep text, timestamps and audio for later.
 - A graphical interface; multiple users or players recording at once.
-- Backups **(proposed)**: the owner handles them.
+- Backups: the owner handles them.
 - Correcting transcripts to publication quality.
 
 ## Anti-goals (failure even if it "works")
@@ -46,10 +45,10 @@ hands-on time as possible. One person does all recording.
 | `spool review 002` | Propose side splits, play excerpts around each, accept or edit |
 | `spool process 002` / `--all` | Export and transcribe reviewed tapes; suits overnight runs |
 | `spool status` | Every tape, its step, warnings |
-| `spool import 001 <files>` **(proposed)** | Copy existing raw captures in as masters, then review and process as normal; earlier outputs are not adopted and originals are left untouched |
+| `spool import 001 <files>` | Copy existing raw captures in as masters, then review and process as normal; earlier outputs are not adopted and originals are left untouched |
 
 ## Tape folder
-Library root is configurable, default `~/Music/tapes` **(proposed)**.
+Library root is configurable, default `~/Music/tapes`.
 
 ```
 002/
@@ -72,27 +71,30 @@ no other recording running; refuse to overwrite.
 
 **Calibration:** owner plays a loud passage from the first side. Set the input
 volume so peaks land between -9 and -6 dBFS with no full-scale samples, then ask
-for a rewind **(proposed: extra headroom, because the unattended second side may
-be louder)**. Gain stays fixed for the whole capture. If clipping occurs later,
+for a rewind (extra headroom, because the unattended second side may
+be louder). Gain stays fixed for the whole capture. If clipping occurs later,
 keep recording, flag it, and let the owner re-record after review.
 
 **Capture:** one continuous 48 kHz 16-bit stereo file. Keep the computer awake.
 Recording starts before the owner presses play. Ctrl-C stops safely. The
 terminal shows elapsed time and level.
 
-**Monitoring, with a visible alert:** clipping; file no longer growing; player
+**Alerts:** a sound and a desktop notification, plus a message in the terminal.
+Phone notifications are a later option (below).
+
+**Monitoring, alerting on:** clipping; file no longer growing; player
 disconnected; long silence. A disconnect keeps what was captured, resumes by
 itself into a further master file when the player returns, and flags the missing
-stretch **(proposed)**. Spool does not stitch sides from pieces: each side is one
+stretch. Spool does not stitch sides from pieces: each side is one
 cut from one master. For a damaged side the owner rewinds and records a new take;
-earlier takes are kept and the owner picks the one to use **(proposed)**.
+earlier takes are kept and the owner picks the one to use.
 
 **Stopping:**
 1. The tape starts repeating (auto-reverse loops forever): compare the latest few
    minutes with the start of the recording.
-2. Silence for 10 minutes **(proposed)**, for players that stop at the end.
+2. Silence for 10 minutes, for players that stop at the end.
 3. A hard cap from the tape length on the card (C60, C90, C120 or minutes): that
-   length plus 15 minutes, or 135 minutes if unknown **(proposed)**.
+   length plus 15 minutes, or 135 minutes if unknown.
 
 Stopping late is acceptable (extra audio is trimmed in review). Stopping early is
 not, so detection must lean towards continuing.
@@ -113,7 +115,7 @@ the master without re-encoding.
 - Stereo masters stay, because slide tapes may carry cue signals. Whether they
   do, on which channel and in what form is unknown. This version processes slide
   tapes like any other; their handling is revisited after one is examined
-  **(proposed)**.
+ .
 - Transcript: local speech model, English, Spanish and Italian kept as spoken,
   then a second pass over gaps. Recovered lines start with `~`; disagreements
   show `[unclear speech]`. Transcripts are labelled drafts. Hand edits are never
@@ -122,7 +124,7 @@ the master without re-encoding.
 ## Deleting
 Nothing is deleted automatically. The WAV capture may be replaced by a lossless
 FLAC master only after decoded audio is verified identical, and only when the
-owner asks **(proposed)**.
+owner asks.
 
 ## Constraints and measured facts (from tape 1, one tape only)
 - Laptop: Bazzite host; the prototype ran in a Fedora distrobox container with
@@ -156,7 +158,15 @@ owner asks **(proposed)**.
   them): treat them as one timeline.
 - Tapes 2 to 4 complete end to end, owner checking splits and stop by hand,
   before unattended stopping is trusted.
-- Hands-on time under 10 minutes per tape, excluding listening **(proposed)**.
+- Hands-on time under 10 minutes per tape, excluding listening.
+
+## Later build options (not in this version)
+- **Phone notifications via [ntfy](https://ntfy.sh/).** Off unless configured.
+  Messages carry only the tape number and the problem, never audio, transcript
+  text or card details. The server address and topic are private settings kept
+  outside the repository. This is the one permitted outbound
+  message. The first version should keep alerting in one place so another channel
+  can be added.
 
 ## Left to the builder
 Language and libraries (suggested: Python with uv and pytest, test-first), module

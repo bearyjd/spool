@@ -6,7 +6,7 @@ draft transcripts, all on your own computer.
 
 **Status: design stage.** There is no working code here yet.
 
-- [Design document](docs/superpowers/specs/2026-11-29-spool-design.md) (draft)
+- [Design document](docs/superpowers/specs/2026-11-29-spool-design.md) (approved)
 
 ## Planned use
 
@@ -22,3 +22,7 @@ spool status        # see every tape's progress
 
 Recordings, transcripts and tape cards are personal material. They stay in a
 library folder outside this repository and must never be committed.
+
+## Licence
+
+[GNU Affero General Public License v3.0](LICENSE).
