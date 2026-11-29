@@ -138,8 +138,8 @@ def _header_warning(problem: HeaderProblem) -> str:
             "the capture may be cut off or unfinalised"
         )
     return (
-        f"{claimed} of audio but the file holds {problem.held_seconds:.2f} s; "
-        "analysing the whole file"
+        f"{claimed} of audio; {problem.unclaimed_bytes} bytes after the claimed "
+        "audio are not whole chunks; analysed as audio and may not be audio"
     )
 
 
@@ -149,11 +149,15 @@ def _tail(errors: IO[bytes]) -> str:
 
 
 def iter_blocks(
-    path: Path, warn: Callable[[str], object] = warnings.warn
+    path: Path,
+    warn: Callable[[str], object] = warnings.warn,
+    on_stale: Callable[[StaleHeader], object] | None = None,
 ) -> Iterator[Block]:
     """Stream the level envelope of the first audio stream in ``path``.
 
-    Problems that leave a usable but doubtful result are passed to ``warn``.
+    Problems that leave a usable but doubtful result are passed to ``warn``. A
+    header that claims too little is also passed to ``on_stale``, before the
+    first block, so a caller can tell which blocks lie past its claim.
     """
     if not path.is_file():
         raise MissingFileError(f"no such file: {path}")
@@ -163,6 +167,8 @@ def iter_blocks(
     problem = _check_header(path)
     if problem is not None:
         warn(_header_warning(problem))
+    if on_stale is not None and isinstance(problem, StaleHeader):
+        on_stale(problem)
     # stderr goes to a file: an unread pipe could fill up and stall ffmpeg.
     with tempfile.TemporaryFile() as errors:
         with subprocess.Popen(

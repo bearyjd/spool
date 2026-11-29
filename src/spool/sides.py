@@ -9,7 +9,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from spool.envelope import BLOCK_SECONDS, Block, SideDetectorError, iter_blocks
@@ -33,8 +33,12 @@ from spool.timeline import (
     find_gaps,
     programme_start,
 )
+from spool.wav import StaleHeader
 
 ERROR_EXIT = 2
+UNCLAIMED_REASON = (
+    "+0.00 depends on bytes after the claimed audio, which may not be audio"
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,8 @@ class Candidate:
     timing_fit: float | None
     score: float
     reasons: tuple[str, ...]
+    # True if bytes past the header's claimed audio decided any of the above.
+    depends_on_unclaimed_bytes: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +128,26 @@ def _analyse_blocks(
     )
 
 
+def _mark_unclaimed(
+    analysis: Analysis,
+    claimed: tuple[Block, ...],
+    tape_minutes: float | None,
+) -> Analysis:
+    """Mark the candidates that the claimed audio alone does not give as they are."""
+    supported = _analyse_blocks(claimed, tape_minutes, ()).candidates
+    candidates = tuple(
+        candidate
+        if candidate in supported
+        else replace(
+            candidate,
+            reasons=(*candidate.reasons, UNCLAIMED_REASON),
+            depends_on_unclaimed_bytes=True,
+        )
+        for candidate in analysis.candidates
+    )
+    return replace(analysis, candidates=candidates)
+
+
 def propose(
     blocks: Sequence[Block], tape_minutes: float | None = None
 ) -> tuple[Candidate, ...]:
@@ -134,8 +160,14 @@ def analyse(path: str | Path, tape_minutes: float | None = None) -> Analysis:
     """Read a WAV capture and report on it. The file is not changed."""
     validate_tape_minutes(tape_minutes)
     warnings: list[str] = []
-    blocks = tuple(iter_blocks(Path(path), warnings.append))
-    return _analyse_blocks(blocks, tape_minutes, tuple(warnings))
+    stale: list[StaleHeader] = []
+    blocks = tuple(iter_blocks(Path(path), warnings.append, stale.append))
+    analysis = _analyse_blocks(blocks, tape_minutes, tuple(warnings))
+    if not stale:
+        return analysis
+    # Only whole blocks inside the claim are free of the bytes after it.
+    claimed = blocks[: int(stale[0].claimed_seconds / BLOCK_SECONDS)]
+    return _mark_unclaimed(analysis, claimed, tape_minutes)
 
 
 def detect_sides(

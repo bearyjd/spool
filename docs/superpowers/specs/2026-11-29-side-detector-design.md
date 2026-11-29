@@ -32,15 +32,33 @@ Three tapes on one player, levels after a roughly 20 Hz high-pass.
   roughly every 6 s. This must not read as a series of switches.
 
 ## Input
-The input must be a WAV file; the format is never guessed. If the header claims
-less audio than the file holds (a capture cut short or still being written), the
-whole file is analysed and a warning says so. If it claims more than the file
+The input must be a WAV file; the format is never guessed.
+
+If bytes follow the claimed audio and they are not accounted for (below), the
+header may be stale (a capture cut short or still being written). The whole file
+is then analysed, and a warning gives the claimed length and the number of bytes
+after it, and says they may not be audio: they could as well be a damaged
+trailer. The RIFF size is not trusted to decide this, since a header updated now
+and then during capture can agree with itself and still be stale. A candidate is
+marked (`depends_on_unclaimed_bytes`, and a +0.00 reason) when analysing only
+the whole blocks inside the claimed length would not give exactly the same
+candidate. The mark does not change its score or rank.
+
+These are accounted for, and are not read as audio: whole chunks; at most 4096
+zero bytes of padding; a final 128-byte block starting `TAG`; and fewer than 8
+spare bytes. Padding and the `TAG` block may follow whole chunks, and the block
+may follow padding. A longer run of zeros could be silent audio, so it counts as
+unaccounted. A header claiming no audio was never finished, so neither padding
+nor a tag is allowed for it.
+
+If the header claims more than the file
 holds, what is there is analysed and a warning gives both lengths and says the
 capture may be cut off or unfinalised, so a partial analysis is not presented as
 complete. A whole file whose header holds a placeholder length gets the same
-warning. Extra chunks after the audio are not read as audio. Errors ffmpeg
-reports while still succeeding become warnings. The report gives the analysed
-duration, to the nearest 0.25 s block.
+warning.
+
+Errors ffmpeg reports while still succeeding become warnings. The report gives
+the analysed duration, to the nearest 0.25 s block.
 
 ## Method
 ffmpeg high-passes at 20 Hz and reports RMS and peak per channel for each
@@ -115,6 +133,10 @@ quiet is preferred to lost audio.
 - Quiet programme or loud hiss around -45 dB defeats the fixed threshold.
 - Timing assumes the capture starts at the beginning of a side.
 - The header check covers ordinary RIFF WAV. RF64 files are left to ffmpeg.
+- A stale header whose unclaimed part passes for chunks, padding, a tag or spare
+  bytes is taken as sound, and that part is not analysed.
+- Damaged trailing data can be analysed as audio, and so produce a candidate. It
+  is marked, not removed.
 
 ## Candidate next step
 Detect a lasting change in left/right balance without a gap, to find the
