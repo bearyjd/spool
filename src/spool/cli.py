@@ -8,7 +8,9 @@ from pathlib import Path
 from spool.card import Card, encode_card, save_new
 from spool.fsutil import fsync_dir, write_json
 from spool.library import STATE_FILE, LibraryError, is_spool_tape, tape_dir
+from spool.reconcile import reconcile
 from spool.settings import CONFIG_FILE, Settings, load_settings
+from spool.status import render_status
 
 STATE_VERSION = 1
 ERROR_EXIT = 1
@@ -83,11 +85,26 @@ def _new(settings: Settings, number: str) -> int:
     return 0
 
 
+def _warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr)
+
+
+def _status(settings: Settings) -> int:
+    for tape, record in reconcile(settings.library, report=_warn):
+        _warn(
+            f"tape {tape} take {record.number:02d} was interrupted; "
+            "what it recorded has been recovered"
+        )
+    print(render_status(settings.library))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="spool", description="Digitise cassettes.")
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("new", help="create a tape folder and its card")
     new.add_argument("number", help="three digits, such as 002")
+    commands.add_parser("status", help="show every tape, recovering unfinished takes")
     return parser
 
 
@@ -95,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
     options = _parser().parse_args(argv)
     try:
         settings = load_settings(os.environ, Path(CONFIG_FILE).expanduser())
+        if options.command == "status":
+            return _status(settings)
         return _new(settings, options.number)
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)

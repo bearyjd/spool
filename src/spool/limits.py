@@ -9,6 +9,9 @@ BYTES_PER_FRAME = 4  # 16-bit stereo
 CAP_MARGIN_S = 15 * 60  # allowed beyond the tape length on the card
 CAP_UNKNOWN_LENGTH_S = 135 * 60
 
+LOCK_RETRY_S = 0.5  # how long to try for the recording lock before giving up
+LOCK_POLL_S = 0.05
+
 
 @dataclass(frozen=True)
 class Limits:

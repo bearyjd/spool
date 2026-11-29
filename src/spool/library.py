@@ -58,3 +58,23 @@ def tape_dir(root: Path, number: str) -> Path:
 
 def is_spool_tape(path: Path) -> bool:
     return (path / STATE_FILE).is_file()
+
+
+def is_managed_tape(folder: Path) -> bool:
+    """A Spool tape under a name that is a tape number."""
+    return TAPE_NUMBER.fullmatch(folder.name) is not None and is_spool_tape(folder)
+
+
+def library_folders(root: Path) -> tuple[Path, ...]:
+    """The library's folders, tapes or not, by name; hidden ones are left out."""
+    try:
+        entries = tuple(root.iterdir())
+    except FileNotFoundError:
+        return ()
+    return tuple(
+        sorted(
+            entry
+            for entry in entries
+            if not entry.name.startswith(".") and entry.is_dir()
+        )
+    )

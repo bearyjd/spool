@@ -228,7 +228,7 @@ class WavWriter:
             rest = rest[written:]
 
 
-def _check_segment(path: Path) -> tuple[int, bool]:
+def check_segment(path: Path) -> tuple[int, bool]:
     """A segment's bytes of whole frames, and whether the file already says so.
 
     Raises ValueError if the header is not the writer's. Only reads.
@@ -253,7 +253,7 @@ def recover_wav(path: Path, fsync: Callable[[int], object] = os.fsync) -> int:
     header is taken to be audio. A consistent file is synced but not written to.
     Raises ValueError, leaving the file alone, if the header is not the writer's.
     """
-    data_bytes, consistent = _check_segment(path)
+    data_bytes, consistent = check_segment(path)
     descriptor = os.open(path, os.O_RDONLY if consistent else os.O_RDWR)
     try:
         if not consistent:
