@@ -113,7 +113,8 @@ def _gaps(timeline: _Timeline) -> list[_Span]:
     """Flip-like quiet stretches with programme before them.
 
     A stretch touching either end of the file has an unknown length, and nothing
-    shows that the player switched there, so it is never proposed.
+    shows that the player switched there, so it is never proposed. At the start,
+    the demand for earlier programme already rules it out.
     """
     window = _count(PROGRAMME_WINDOW_SECONDS)
     return [
@@ -121,7 +122,6 @@ def _gaps(timeline: _Timeline) -> list[_Span]:
         # Between two stretches of programme, a gap starts and ends quiet.
         for is_programme, gap in _runs(timeline.sustained)
         if not is_programme
-        and gap.start > 0
         and gap.end < len(timeline.blocks)
         and _is_flip_like(timeline, gap)
         and timeline.has_programme(gap.start - window, gap.start)

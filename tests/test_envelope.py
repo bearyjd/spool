@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from synth import Seg, programme, write_wav
 
@@ -73,10 +75,12 @@ def test_iter_blocks_measures_quarter_second_levels(tmp_path, rate):
     assert result[1].peak_left > result[1].rms_left
 
 
-def test_iter_blocks_accepts_a_name_that_looks_like_a_protocol(tmp_path):
-    path = write_wav(tmp_path / "http:side.wav", [programme(1)])
+def test_iter_blocks_accepts_a_name_that_looks_like_a_protocol(tmp_path, monkeypatch):
+    write_wav(tmp_path / "http:side.wav", [programme(1)])
+    # Only a relative name could be mistaken for a protocol.
+    monkeypatch.chdir(tmp_path)
 
-    assert len(list(iter_blocks(path))) == 4
+    assert len(list(iter_blocks(Path("http:side.wav")))) == 4
 
 
 def test_iter_blocks_can_be_abandoned_early(tmp_path):
