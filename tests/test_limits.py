@@ -42,6 +42,7 @@ def test_defaults():
         "flat_window_s": 1.0,
         "clip_rearm_s": 30.0,
         "click_s": 0.75,
+        "gain_tolerance_db": 1.0,
     }
 
 

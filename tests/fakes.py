@@ -1,10 +1,20 @@
 """Stand-ins for the player and its audio. Everything here is generated."""
 
-import numpy as np
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
 
-from spool.limits import CHANNELS, RATE
+import numpy as np
+from takes import make_tape
+
+from spool.audio.base import Identity, StreamLost
+from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE, Limits
+from spool.recorder import Deps, run_take
+from spool.repeat import RepeatParams
+from spool.take import TakeRecord, create_take_dir, save_take
 
 FULL_SCALE = 32768
+PLAYER = Identity("ffff:0001", "SN0001", "1/4")
 
 
 def _sine(db: float, frames: int, hz: float) -> np.ndarray:
@@ -26,3 +36,235 @@ def tone(
 
 def zeros(seconds: float) -> bytes:
     return bytes(round(seconds * RATE) * CHANNELS * 2)
+
+
+@dataclass(frozen=True)
+class Audio:
+    """Audio that arrives at the pace it plays."""
+
+    pcm: bytes
+
+
+@dataclass(frozen=True)
+class Stall:
+    """Time in which no frames arrive."""
+
+    seconds: float
+
+
+@dataclass(frozen=True)
+class Lost:
+    """The read fails."""
+
+    kind: str = "disconnect"
+
+
+@dataclass(frozen=True)
+class Moved:
+    """Audio captured from something else: ``to``, or nothing known."""
+
+    to: Identity | None
+    pcm: bytes
+
+
+@dataclass(frozen=True)
+class Absent:
+    """The stream is lost and the player stays away for a while."""
+
+    seconds: float
+
+
+@dataclass(frozen=True)
+class Overrun:
+    """The capture buffer drops audio."""
+
+
+class FakeClock:
+    def __init__(self, start: float = 0.0) -> None:
+        self.time = start
+
+    def __call__(self) -> float:
+        return self.time
+
+    def advance(self, seconds: float) -> None:
+        self.time += seconds
+
+
+class FakeStream:
+    """Plays the player's script. An exception in the script is raised by a read."""
+
+    def __init__(self, player: "FakePlayer") -> None:
+        self._player = player
+        self.identity = player.identity
+        self._current: Identity | None = player.identity
+        self._overruns = 0
+        self.closed = False
+
+    def read(self, timeout_s: float) -> bytes:
+        self._player.log.append(("read",))
+        script = self._player.script
+        while script and isinstance(script[0], Overrun):
+            script.popleft()
+            self._overruns += 1
+        if not script:
+            self._player.clock.advance(timeout_s)
+            return b""
+        item = script.popleft()
+        match item:
+            case Audio(pcm):
+                self._current = self.identity
+                return self._take(pcm, timeout_s, Audio)
+            case Moved(to, pcm):
+                self._current = to
+                return self._take(pcm, timeout_s, lambda rest: Moved(to, rest))
+            case Stall(seconds):
+                passed = min(timeout_s, seconds)
+                if seconds > passed:
+                    script.appendleft(Stall(seconds - passed))
+                self._player.clock.advance(passed)
+                return b""
+            case Lost(kind):
+                raise StreamLost("the fake stream was lost", kind=kind)
+            case Absent(seconds):
+                self._player.absent_until = self._player.clock() + seconds
+                raise StreamLost("the fake player went away")
+            case _:
+                raise item
+
+    def _take(self, pcm: bytes, timeout_s: float, again) -> bytes:
+        """At most ``timeout_s`` of the audio; the rest stays in the script."""
+        size = round(timeout_s * RATE) * BYTES_PER_FRAME
+        chunk, rest = pcm[:size], pcm[size:]
+        if rest:
+            self._player.script.appendleft(again(rest))
+        self._player.clock.advance(len(chunk) / BYTES_PER_FRAME / RATE)
+        return chunk
+
+    def current_identity(self) -> Identity | None:
+        return self._current
+
+    def overruns(self) -> int:
+        return self._overruns
+
+    def close(self) -> None:
+        self.closed = True
+        if self._player.close_error:
+            raise self._player.close_error
+
+
+class FakePlayer:
+    """A player whose streams share one script; once it is used up, ``stop``."""
+
+    def __init__(
+        self,
+        script: list,
+        clock: FakeClock,
+        identity: Identity = PLAYER,
+        stop: str = "owner",
+        open_error: Exception | None = None,
+        close_error: Exception | None = None,
+        log: list | None = None,
+    ) -> None:
+        self.script = deque(script)
+        self.clock = clock
+        self.identity = identity
+        self.stop = stop
+        self.open_error = open_error
+        self.close_error = close_error
+        self.log = [] if log is None else log
+        self.absent_until = 0.0
+        self.streams: list[FakeStream] = []
+
+    def find(self) -> Identity | None:
+        return None if self.clock() < self.absent_until else self.identity
+
+    def open(self, identity: Identity) -> FakeStream:
+        self.log.append(("open",))
+        if self.open_error:
+            raise self.open_error
+        if self.find() is None:
+            raise StreamLost("the fake player is away")
+        self.streams.append(FakeStream(self))
+        return self.streams[-1]
+
+    def stop_requested(self) -> str | None:
+        return None if self.script else self.stop
+
+
+class FakeMixer:
+    """A volume control that reads back ``offset_db`` away from what was set."""
+
+    def __init__(
+        self,
+        offset_db: float = 0.0,
+        error: Exception | None = None,
+        log: list | None = None,
+    ) -> None:
+        self.offset_db = offset_db
+        self.error = error
+        self.db = 0.0
+        self.calls: list[tuple] = []
+        self.log = [] if log is None else log
+
+    def _call(self, *call: object) -> None:
+        self.calls.append(call)
+        self.log.append(call)
+        if self.error:
+            raise self.error
+
+    def range_db(self, identity: Identity) -> tuple[float, float]:
+        self._call("range_db", identity)
+        return -12.0, 12.0
+
+    def get_db(self, identity: Identity) -> float:
+        self._call("get_db", identity)
+        return self.db + self.offset_db
+
+    def set_db(self, identity: Identity, db: float) -> None:
+        self._call("set_db", identity, db)
+        self.db = db
+
+
+def harness(
+    tmp_path: Path,
+    script: list,
+    *,
+    gain_db: float | None = -6.0,
+    cap_s: float = 60.0,
+    limits: Limits | None = None,
+    repeat: RepeatParams | None = None,
+    clock: FakeClock | None = None,
+    player: FakePlayer | None = None,
+    **deps: object,
+) -> tuple[TakeRecord, list, Path]:
+    """Run one take and return its record, the notices sent and its folder.
+
+    ``script`` is ignored when a ``player`` is given. Other keywords replace
+    fields of ``Deps``.
+    """
+    clock = clock or FakeClock()
+    player = player or FakePlayer(script, clock)
+    take_dir = create_take_dir(make_tape(tmp_path), 1)
+    record = TakeRecord(1, "recorded", "recording", gain_db=gain_db)
+    save_take(take_dir, record)
+    notices: list = []
+    defaults = {
+        "player": player,
+        "mixer": FakeMixer(),
+        "now": clock,
+        "notify": notices.append,
+        "stop_requested": player.stop_requested,
+        "play_confirmed": lambda: False,
+        "free_bytes": lambda path: 2**40,
+        "show": lambda seconds, peak: None,
+    }
+    done = run_take(
+        take_dir,
+        record,
+        PLAYER,
+        cap_s,
+        Deps(**(defaults | deps)),
+        limits or Limits(),
+        repeat or RepeatParams(),
+    )
+    return done, notices, take_dir

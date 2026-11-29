@@ -43,6 +43,7 @@ class Limits:
     flat_window_s: float = 1.0
     clip_rearm_s: float = 30.0  # audio without clipping that ends a clipping episode
     click_s: float = 0.75  # loud runs no longer than this, tail included, are clicks
+    gain_tolerance_db: float = 1.0  # a gain read-back this close is the gain set
 
 
 def cap_seconds(tape_minutes: int | None) -> float:
