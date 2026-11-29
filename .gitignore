@@ -24,6 +24,7 @@ card.toml
 .omc/
 .claude/
 .trail/
+/graft/
 
 # Python
 __pycache__/
