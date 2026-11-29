@@ -1,0 +1,34 @@
+# Personal material never belongs in this repository
+tapes/
+card.toml
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.srt
+*.vtt
+*.lrc
+*.txt
+!requirements*.txt
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.mp4
+*.mkv
+*.log
+
+# Secrets and local tooling
+.env
+.env.*
+.omc/
+.claude/
+.trail/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
