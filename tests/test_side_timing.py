@@ -97,6 +97,22 @@ def test_a_better_fit_beats_the_programme_start():
     assert "after the gap at 0:00:09.00" in timing.reason
 
 
+def test_on_an_equal_partial_fit_the_programme_start_is_preferred():
+    # 30 minute sides: 1719 and 2007 s are both 45 s outside the window.
+    timing = timing_evidence(1719.0, 0.0, (3726.0,), 60)
+
+    assert timing.fit == pytest.approx(0.5)
+    assert "after programme start" in timing.reason
+
+
+def test_on_an_equal_partial_fit_the_earliest_other_gap_is_preferred():
+    # The same two distances, this time to the gaps before and after.
+    timing = timing_evidence(3719.0, None, (5726.0, 2000.0), 60)
+
+    assert timing.fit == pytest.approx(0.5)
+    assert "after the gap at 0:33:20.00" in timing.reason
+
+
 @pytest.mark.parametrize("programme_start", [None, 100, 200])
 def test_a_programme_start_not_before_the_gap_is_not_a_reference(programme_start):
     timing = timing_evidence(100, programme_start, (224,), TAPE_MINUTES)

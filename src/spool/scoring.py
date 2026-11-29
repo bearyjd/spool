@@ -16,6 +16,7 @@ HEAVY_INTERRUPTION_FRACTION = 0.25
 TYPICAL_GAP_SECONDS = (5.0, 15.0)
 SIDE_STRETCH = (0.98, 1.09)  # measured sides ran up to about 8 percent long
 TIMING_FALLOFF = 0.05  # of one nominal side, outside the stretch window
+FIT_TIE_DIGITS = 9  # fits equal to this many decimal places are a tie
 MAX_SIDE_MULTIPLE = 4
 TAPE_MINUTES_RANGE = (1.0, 600.0)
 
@@ -146,8 +147,12 @@ def timing_evidence(
     distances = _distances(
         gap_start, programme_start, other_starts, tape_minutes * 60 / 2
     )
-    # max keeps the first of equal fits.
-    best = max(distances, key=lambda distance: distance.fit, default=None)
+    # max keeps the first of a tie. Rounding stops float noise from breaking one.
+    best = max(
+        distances,
+        key=lambda distance: round(distance.fit, FIT_TIE_DIGITS),
+        default=None,
+    )
     lone = "no other switch to compare with"
     if best is None:  # every other gap is a reference, so there is none
         return Timing(None, 0.0, f"{lone}: no programme start before this gap")
