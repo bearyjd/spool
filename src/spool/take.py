@@ -23,7 +23,7 @@ INTERRUPTED_REASONS = (
 )  # fmt: skip
 STOP_REASONS = COMPLETE_REASONS + INTERRUPTED_REASONS
 # The audio may end before the tape did.
-TRUNCATING_REASONS = ("cap", "disconnect", "stall", "moved", "killed")
+TRUNCATING_REASONS = ("cap", "disconnect", "stall", "moved", "disk_full", "killed")
 FLAGS = (
     "possibly_truncated", "gap", "clipping", "channel_lost", "overrun",
     "gain_changed", "calibration_override", "possible_dropout",
@@ -65,11 +65,19 @@ def add_flag(record: TakeRecord, flag: str) -> TakeRecord:
     return replace(record, flags=(*record.flags, flag))
 
 
+def _flag_full_disk(record: TakeRecord) -> TakeRecord:
+    """Flag an interrupted take that met a full disk, whatever stopped it."""
+    full = any(notice.kind == "disk_full" for notice in record.notices)
+    if full and record.status == "interrupted":
+        return add_flag(record, "possibly_truncated")
+    return record
+
+
 def add_notice(record: TakeRecord, notice: Notice) -> TakeRecord:
     """The record with the notice, and the flag that kind of notice calls for."""
     noted = replace(record, notices=(*record.notices, notice))
     flag = NOTICE_FLAGS.get(notice.kind)
-    return noted if flag is None else add_flag(noted, flag)
+    return _flag_full_disk(noted if flag is None else add_flag(noted, flag))
 
 
 def finish(record: TakeRecord, reason: str) -> TakeRecord:
@@ -80,7 +88,7 @@ def finish(record: TakeRecord, reason: str) -> TakeRecord:
     done = replace(record, status=status, stop_reason=reason)
     if reason in TRUNCATING_REASONS:
         return add_flag(done, "possibly_truncated")
-    return done
+    return _flag_full_disk(done)
 
 
 def segment_name(position: int) -> str:

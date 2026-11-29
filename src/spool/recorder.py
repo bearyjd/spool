@@ -450,9 +450,12 @@ class _Capture:
         segments = (*earlier, replace(last, frames=frames))
         self._record = replace(self._record, segments=segments)
 
-    def _close_failed(self, error: OSError) -> None:
+    def _close_failed(self, error: Exception) -> None:
         """Remember a failed close: the take can no longer end complete."""
-        logger.warning("the segment could not be closed: %s", error)
+        unforeseen = not isinstance(error, OSError)
+        logger.warning(
+            "the segment could not be closed: %s", error, exc_info=unforeseen
+        )
         self._sync_failure = f"the segment could not be synced to disk: {error}"
         if is_disk_full(error):
             self._full = fault_for(error)
@@ -462,7 +465,7 @@ class _Capture:
         for _ in range(2):
             try:
                 self._close_segment()
-            except OSError as error:
+            except Exception as error:  # noqa: BLE001 - the take must still end
                 self._close_failed(error)
             else:
                 return True
@@ -549,12 +552,15 @@ class _Capture:
     def _release(self) -> None:
         """Let go of the reserve, the file and the stream, however it ended."""
         free_reserve(self._take_dir)
-        if self._writer is not None:
-            try:
+        try:
+            if self._writer is not None:
                 self._writer.close()  # does nothing if already closed
-            except OSError as error:
-                logger.warning("the segment is left for recovery: %s", error)
-        self._drop_stream()
+        except Exception as error:  # whatever it is, the stream must still go
+            logger.warning(
+                "the segment is left for recovery: %s", error, exc_info=True
+            )
+        finally:
+            self._drop_stream()
 
 
 def run_take(

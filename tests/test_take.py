@@ -20,7 +20,7 @@ from spool.take import (
     take_dirs,
 )
 
-TRUNCATING = ("cap", "disconnect", "stall", "moved", "killed")
+TRUNCATING = ("cap", "disconnect", "stall", "moved", "disk_full", "killed")
 FULL = TakeRecord(
     number=3,
     source="imported",
@@ -66,6 +66,37 @@ def test_finish_interrupts(reason):
 def test_finish_flags_possibly_truncated(reason):
     flags = finish(record(), reason).flags
     assert flags == (("possibly_truncated",) if reason in TRUNCATING else ())
+
+
+@pytest.mark.parametrize(
+    "reason", ["startup_timeout", "terminated", "error", "disk_full"]
+)
+def test_finish_flags_an_interrupted_take_with_a_disk_full_notice(reason):
+    full = record(notices=(Notice("disk_full", 1.0, "full"),))
+    assert finish(full, reason).flags == ("possibly_truncated",)
+
+
+@pytest.mark.parametrize("reason", ["owner", "terminated", "error"])
+def test_a_disk_full_notice_on_an_interrupted_take_flags_it_once(reason):
+    before = record(status="interrupted", stop_reason=reason)
+    after = before
+    for at_s in (1.0, 2.0):
+        after = add_notice(after, Notice("disk_full", at_s, "full"))
+    assert after.flags == ("possibly_truncated",)
+    assert before == record(status="interrupted", stop_reason=reason)
+
+
+@pytest.mark.parametrize("status", ["recording", "complete"])
+def test_a_disk_full_notice_flags_only_interrupted_takes(status):
+    noted = add_notice(record(status=status), Notice("disk_full", 1.0, "full"))
+    assert noted.flags == ()
+
+
+def test_a_low_disk_warning_does_not_flag_truncation():
+    low = Notice("disk_low", 1.0, "low")
+    assert finish(record(notices=(low,)), "error").flags == ()
+    interrupted = record(status="interrupted", stop_reason="error")
+    assert add_notice(interrupted, low).flags == ()
 
 
 def test_finish_returns_a_new_record_and_refuses_unknown_reasons():
