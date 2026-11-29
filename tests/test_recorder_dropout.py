@@ -140,8 +140,9 @@ def test_a_loss_is_reported_when_reads_return_each_period(
 
 def test_late_audio_followed_by_period_reads_is_not_a_dropout(tmp_path):
     clock = FakeClock()
-    show = slow_passes(clock, {0.5: 3.0}, every=0.015)
-    script = [Audio(HALF), Late(tone(-12, 3.0)), *periods(2.0, 0.015)]
+    # More than the jitter is still waiting after 1 s of the backlog is read.
+    show = slow_passes(clock, {0.5: 5.0}, every=0.015)
+    script = [Audio(HALF), Late(tone(-12, 5.0)), *periods(2.0, 0.015)]
     record, notices, _ = harness(
         tmp_path, script, clock=clock, show=show, limits=Limits()
     )
