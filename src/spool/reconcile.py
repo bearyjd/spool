@@ -1,6 +1,7 @@
 """Recover the takes of a recorder that died, without touching any other."""
 
 import logging
+import stat
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +27,7 @@ from spool.take import (
     segment_files,
     take_dirs,
 )
-from spool.wav import check_segment, recover_wav
+from spool.wav import recover_wav
 
 CUT_OFF = "the recording was cut off before it finished"
 
@@ -57,35 +58,52 @@ def _all_segments(take_dir: Path, listed: tuple[Segment, ...]) -> tuple[Segment,
     return (*listed, *unlisted)
 
 
-def _recovered(take_dir: Path, record: TakeRecord) -> TakeRecord:
-    """Finish the take's segments and return the record to save.
+def _recover_segment(path: Path) -> tuple[int, str | None]:
+    """A segment's frames; or 0 and what is wrong with it, leaving it as it is.
 
-    Raises OSError or ValueError if a segment cannot be recovered.
+    That is for a segment that will never be recoverable. An OSError may pass, so
+    it is raised, for the take to be tried again.
+    """
+    try:
+        # Not following links: one could lead to the audio of another take.
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return 0, f"{path.name} is not a regular file"
+    except FileNotFoundError:
+        return 0, f"{path.name} is missing"
+    try:
+        return recover_wav(path), None
+    except ValueError as error:
+        reason = str(error).removeprefix(f"{path}: ")
+        return 0, f"{path.name} could not be recovered: {reason}"
+
+
+def _recovered(
+    take_dir: Path, record: TakeRecord
+) -> tuple[TakeRecord, tuple[str, ...]]:
+    """Finish the take's segments; return the record to save and any bad segments.
+
+    A bad segment keeps its entry, with no frames. Raises OSError if the take
+    should be tried again.
     """
     segments = _all_segments(take_dir, record.segments)
-    paths = tuple(take_dir / segment.file for segment in segments)
-    # All are checked before any is touched. A link could lead to another take.
-    absent = [p.name for p in paths if p.is_symlink() or not p.is_file()]
-    if absent:
-        raise ValueError(f"missing or not a regular file: {', '.join(absent)}")
-    for path in paths:
-        check_segment(path)  # only reads; refuses what recover_wav would
-    segments = tuple(
-        replace(segment, frames=recover_wav(path))
-        for segment, path in zip(segments, paths, strict=True)
-    )
     if any(s.gap_before_s is None for s in segments[len(record.segments) :]):
         record = add_flag(record, "gap")
-    seconds = sum(segment.frames for segment in segments) / RATE
-    noted = add_notice(
-        replace(record, segments=segments), Notice("interrupted", seconds, CUT_OFF)
+    results = tuple(_recover_segment(take_dir / segment.file) for segment in segments)
+    segments = tuple(
+        replace(segment, frames=frames)
+        for segment, (frames, _) in zip(segments, results, strict=True)
     )
-    return finish(noted, "killed")
+    problems = tuple(problem for _, problem in results if problem is not None)
+    seconds = sum(segment.frames for segment in segments) / RATE
+    noted = replace(record, segments=segments)
+    for message in (CUT_OFF, *problems):
+        noted = add_notice(noted, Notice("interrupted", seconds, message))
+    return finish(noted, "killed"), problems
 
 
 def _recover_take(
     root: Path, take: tuple[str, int], take_dir: Path, save: Save
-) -> TakeRecord | None:
+) -> tuple[TakeRecord, tuple[str, ...]] | None:
     # The order matters. A recorder describes its take before creating it, so a
     # record loaded first belongs to a recorder the check can see.
     if _unfinished(take_dir) is None or active_take(root) == take:
@@ -94,9 +112,9 @@ def _recover_take(
     record = _unfinished(take_dir)
     if record is None:
         return None
-    recovered = _recovered(take_dir, record)
+    recovered, problems = _recovered(take_dir, record)
     save(take_dir, recovered)
-    return recovered
+    return recovered, problems
 
 
 def _recover_tape(
@@ -112,12 +130,16 @@ def _recover_tape(
         return ()
     recovered: tuple[tuple[str, TakeRecord], ...] = ()
     for number, take_dir in takes:
+        label = f"tape {name} take {number:02d}"
         try:
-            record = _recover_take(root, (name, number), take_dir, save)
+            outcome = _recover_take(root, (name, number), take_dir, save)
         except (OSError, ValueError) as error:
-            report(f"tape {name} take {number:02d} was not recovered: {error}")
+            report(f"{label} was not recovered: {error}")
             continue
-        if record is not None:
+        if outcome is not None:
+            record, problems = outcome
+            for problem in problems:
+                report(f"{label}: {problem}")
             recovered = (*recovered, (name, record))
     return recovered
 
@@ -128,8 +150,10 @@ def reconcile(
     """Recover every unfinished take that no one is recording.
 
     Returns the tape number and new record of each take recovered by this call.
-    A take that cannot be recovered keeps its record as it was and is described
-    to ``report``; a later call tries again.
+    A segment that is missing or is not Spool's does not hold its take back: it
+    is described to ``report`` and the rest is recovered. A take that cannot be
+    read or saved keeps its record as it was and is also described to
+    ``report``; a later call tries again.
     """
     root = safe_path(root)
     return tuple(

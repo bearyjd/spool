@@ -1,5 +1,6 @@
 import errno
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from takes import (
@@ -245,56 +246,122 @@ def test_take_folder_without_record_is_left_alone(tmp_path, reports):
     assert snapshot(tmp_path) == before
 
 
-def test_missing_segment_is_reported_and_nothing_is_touched(tmp_path, reports):
-    folder = dead_take(make_tape(tmp_path))
-    listed = (Segment(segment_name(1), 0, 0.0), Segment(segment_name(2), 0, None))
-    save_take(folder, replace(load_take(folder), segments=listed))
-    before = snapshot(tmp_path)
+def three_segment_take(root):
+    """A dead take: one closed segment, one open, and a third left to the test."""
+    folder = create_take_dir(make_tape(root), 1)
+    listed = (
+        finished_segment(folder, 1, 100),
+        Segment(segment_name(2), 0, 1.5),
+        Segment(segment_name(3), 0, None),
+    )
+    save_take(folder, TakeRecord(1, "recorded", "recording", segments=listed))
+    unfinished_segment(folder, 2, 200)
+    return folder
 
+
+def check_recovered_around(folder, record, frames, bad):
+    """The take ended as killed, with every segment but the ``bad`` one finished."""
+    assert load_take(folder) == record
+    assert (record.status, record.stop_reason) == ("interrupted", "killed")
+    assert "possibly_truncated" in record.flags
+    assert [s.file for s in record.segments] == [segment_name(n) for n in (1, 2, 3)]
+    assert [s.frames for s in record.segments] == frames
+    for segment in record.segments:
+        if segment.file != bad:
+            assert audio_of(folder / segment.file) == pcm(segment.frames)
+            assert find_stale_header(folder / segment.file) is None
+    assert any(bad in notice.message for notice in record.notices)
+
+
+@pytest.mark.parametrize("content", [b"", b"RIFF", b"not a segment " * 10])
+def test_dead_take_with_a_bad_last_segment_is_recovered(tmp_path, reports, content):
+    """Such as the empty file a power cut leaves while a segment is being made."""
+    folder = three_segment_take(tmp_path)
+    (folder / "seg-003.wav").write_bytes(content)
+
+    ((_, record),) = run(tmp_path, reports)
+
+    check_recovered_around(folder, record, [100, 200, 0], "seg-003.wav")
+    assert [s.gap_before_s for s in record.segments] == [0.0, 1.5, None]
+    assert (folder / "seg-003.wav").read_bytes() == content
+    assert len(reports) == 1
+    assert "tape 002 take 01" in reports[0] and "seg-003.wav" in reports[0]
     assert run(tmp_path, reports) == ()
 
-    assert snapshot(tmp_path) == before
-    assert len(reports) == 1 and "seg-002.wav" in reports[0]
+
+@pytest.mark.parametrize("position", [1, 2, 3])
+def test_missing_segment_does_not_hold_the_take(tmp_path, reports, position):
+    folder = three_segment_take(tmp_path)
+    unfinished_segment(folder, 3, 50)
+    missing = segment_name(position)
+    (folder / missing).unlink()
+
+    ((_, record),) = run(tmp_path, reports)
+
+    frames = [0 if n == position else size for n, size in enumerate((100, 200, 50), 1)]
+    check_recovered_around(folder, record, frames, missing)
+    assert not (folder / missing).exists()
+    assert len(reports) == 1 and missing in reports[0]
 
 
-def test_symlinked_segment_is_never_followed(tmp_path, reports):
-    tape = make_tape(tmp_path)
+def test_bad_unlisted_segment_gets_an_entry(tmp_path, reports):
+    folder = dead_take(make_tape(tmp_path), frames=100)
+    (folder / "seg-002.wav").write_bytes(b"")
+
+    ((_, record),) = run(tmp_path, reports)
+
+    assert record.segments == (
+        Segment("seg-001.wav", 100, 0.0),
+        Segment("seg-002.wav", 0, None),
+    )
+    assert record.flags == ("gap", "possibly_truncated")
+    assert (folder / "seg-002.wav").read_bytes() == b""
+    assert len(reports) == 1
+
+
+@pytest.mark.parametrize("kind", ["link", "folder"])
+def test_segment_that_is_not_a_file_is_never_opened(tmp_path, reports, kind):
     elsewhere = unfinished_segment(tmp_path, 1, 100)
-    folder = create_take_dir(tape, 1)
+    folder = create_take_dir(make_tape(tmp_path), 1)
     save_take(folder, TakeRecord(1, "recorded", "recording"))
-    (folder / "seg-001.wav").symlink_to(elsewhere)
+    if kind == "link":
+        (folder / "seg-001.wav").symlink_to(elsewhere)
+    else:
+        (folder / "seg-001.wav").mkdir()
     before = elsewhere.read_bytes()
-    assert run(tmp_path, reports) == ()
+
+    ((_, record),) = run(tmp_path, reports)
+
+    assert record.segments == (Segment("seg-001.wav", 0, 0.0),)
     assert elsewhere.read_bytes() == before
-    assert "seg-001.wav" in reports[0]
+    assert len(reports) == 1 and "seg-001.wav" in reports[0]
 
 
-def test_rejected_segment_keeps_the_take_unrecovered(tmp_path, reports):
-    tape = make_tape(tmp_path)
-    bad = dead_take(tape, 1, frames=100)
-    (bad / "seg-002.wav").write_bytes(b"")  # created, header never reached disk
-    dead_take(tape, 2)
-    before = snapshot(bad)
+@pytest.mark.parametrize("step", ["looking", "patching"])
+def test_oserror_on_one_segment_leaves_the_take_to_retry(
+    tmp_path, monkeypatch, reports, step
+):
+    folder = three_segment_take(tmp_path)
+    unfinished_segment(folder, 3, 50)
+    record = (folder / RECORD_FILE).read_bytes()
+    owner, name = {
+        "looking": (Path, "lstat"),
+        "patching": (reconcile_module, "recover_wav"),
+    }[step]
+    original = getattr(owner, name)
 
-    recovered = run(tmp_path, reports)
-
-    assert [r.number for _, r in recovered] == [2]
-    assert snapshot(bad) == before  # not even the good segment before it
-    assert len(reports) == 1 and "seg-002.wav" in reports[0]
-
-
-def test_failed_recovery_is_reported_and_retried(tmp_path, monkeypatch, reports):
-    folder = dead_take(make_tape(tmp_path))
-
-    def failing(path):
-        raise OSError(errno.EIO, "Input/output error")
+    def failing(path, *args, **kwargs):
+        if path.name == "seg-002.wav":
+            raise OSError(errno.EIO, "Input/output error")
+        return original(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(reconcile_module, "recover_wav", failing)
+        patch.setattr(owner, name, failing)
         assert run(tmp_path, reports) == ()
-    assert load_take(folder).status == "recording"
-    assert "Input/output error" in reports[0]
-    assert len(run(tmp_path, reports)) == 1
+    assert (folder / RECORD_FILE).read_bytes() == record
+    assert len(reports) == 1 and "Input/output error" in reports[0]
+    ((_, recovered),) = run(tmp_path, reports)
+    assert [s.frames for s in recovered.segments] == [100, 200, 50]
 
 
 def test_failed_save_is_reported_and_retried(tmp_path, reports):

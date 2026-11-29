@@ -93,7 +93,7 @@ def _status(settings: Settings) -> int:
     for tape, record in reconcile(settings.library, report=_warn):
         _warn(
             f"tape {tape} take {record.number:02d} was interrupted; "
-            "what it recorded has been recovered"
+            "what could be recovered of it has been"
         )
     print(render_status(settings.library))
     return 0

@@ -5,6 +5,7 @@ from spool import status as status_module
 from spool.limits import RATE
 from spool.lock import RecordingLock
 from spool.notice import Notice
+from spool.reconcile import reconcile
 from spool.status import render_status
 from spool.take import (
     RECORD_FILE,
@@ -95,6 +96,17 @@ def test_take_finished_while_status_looked_is_shown_finished(tmp_path, monkeypat
     text = render_status(tmp_path)
     assert step_of(text, "002") == "captured"
     assert "take 01  complete (owner)" in text
+
+
+def test_status_shows_the_bad_segment_of_a_recovered_take(tmp_path):
+    folder = dead_take(make_tape(tmp_path))
+    (folder / "seg-002.wav").write_bytes(b"")
+    reconcile(tmp_path, report=lambda message: None)
+
+    text = render_status(tmp_path)
+
+    assert "take 01  interrupted (killed)" in text
+    assert "interrupted: seg-002.wav could not be recovered" in text
 
 
 def test_status_reports_take_folder_without_record(tmp_path):
