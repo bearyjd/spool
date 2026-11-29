@@ -75,27 +75,62 @@ def has_full_scale(frames: np.ndarray) -> bool:
     return bool(np.any(frames >= CLIPPED_SAMPLE) or np.any(frames <= -CLIPPED_SAMPLE))
 
 
-def _count_runs(mask: np.ndarray, length: int) -> int:
-    """How many unbroken stretches of at least ``length`` the mask holds."""
+def _runs(mask: np.ndarray, length: int) -> tuple[np.ndarray, np.ndarray]:
+    """Starts and ends of the unbroken stretches of at least ``length``."""
     padded = np.concatenate(([False], mask, [False]))
     edges = np.flatnonzero(padded[1:] != padded[:-1])
-    return int(np.count_nonzero(edges[1::2] - edges[::2] >= length))
+    starts, ends = edges[::2], edges[1::2]
+    long_enough = ends - starts >= length
+    return starts[long_enough], ends[long_enough]
 
 
-def _channel_is_flat(samples: np.ndarray, limits: Limits) -> bool:
+def _channel_flat_end(samples: np.ndarray, limits: Limits) -> int:
     floor = FULL_SCALE * 10 ** (limits.flat_peak_db / 20)
     extremes = {int(samples.max()), int(samples.min())}
-    runs = sum(
-        _count_runs(samples == extreme, limits.flat_run)
+    runs = [
+        _runs(samples == extreme, limits.flat_run)
         for extreme in extremes
         if abs(extreme) >= floor
+    ]
+    count = sum(len(starts) for starts, _ in runs)
+    if count < limits.flat_runs:
+        return 0
+    # Runs at the two extremes cannot overlap, so both orders agree.
+    starts = np.sort(np.concatenate([starts for starts, _ in runs]))
+    ends = np.sort(np.concatenate([ends for _, ends in runs]))
+    others = limits.flat_runs - 1
+    spans = starts[others:] - starts[: count - others]
+    grouped = np.flatnonzero(spans <= round(limits.flat_window_s * RATE))
+    return int(ends[grouped[-1] + others]) if grouped.size else 0
+
+
+def flat_top_end(frames: np.ndarray, limits: Limits = DEFAULT_LIMITS) -> int:
+    """Where the last flat-topped stretch in one window ends; 0 if there is none.
+
+    That is ``flat_runs`` stretches of ``flat_run`` identical samples, starting
+    within ``flat_window_s`` of each other, at the highest or lowest value that
+    either channel of ``frames`` holds. Pass at most ``flat_history_frames``.
+    """
+    if not len(frames):
+        return 0
+    return max(
+        _channel_flat_end(frames[:, channel], limits)
+        for channel in range(frames.shape[1])
     )
-    return runs >= limits.flat_runs
+
+
+def flat_history_frames(limits: Limits) -> int:
+    """How much audio a check must see so that checks ``block_s`` apart miss nothing.
+
+    That is a window, the audio new since the check before, and one run more, so
+    that the first run of a group is still whole when its last one is complete.
+    """
+    return round((limits.flat_window_s + limits.block_s) * RATE) + limits.flat_run
 
 
 def _windows(frames: np.ndarray, limits: Limits) -> list[np.ndarray]:
     """Overlapping windows covering ``frames``, one block apart and to its end."""
-    size = round(limits.flat_window_s * RATE)
+    size = flat_history_frames(limits)
     last = max(len(frames) - size, 0)
     starts = {*range(0, last + 1, round(limits.block_s * RATE)), last}
     return [frames[start : start + size] for start in sorted(starts)]
@@ -104,13 +139,6 @@ def _windows(frames: np.ndarray, limits: Limits) -> list[np.ndarray]:
 def flat_topped(frames: np.ndarray, limits: Limits = DEFAULT_LIMITS) -> bool:
     """Whether either channel is clipped flat, possibly below full scale.
 
-    That is ``flat_runs`` stretches of ``flat_run`` identical samples at the
-    highest or lowest value of a window ``flat_window_s`` long.
+    Audio of any length is checked a window at a time; see ``flat_top_end``.
     """
-    if not len(frames):
-        return False
-    return any(
-        _channel_is_flat(window[:, channel], limits)
-        for window in _windows(frames, limits)
-        for channel in range(window.shape[1])
-    )
+    return any(flat_top_end(window, limits) for window in _windows(frames, limits))

@@ -1,3 +1,4 @@
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -96,6 +97,36 @@ def test_zeros_alert_needs_the_whole_time_and_rearms():
     assert heard(twice) == [("zeros", 1.0), ("zeros", 2.75)]
 
 
+def dropout(start: int, frames: int, seconds: float = 3.0) -> np.ndarray:
+    """A steady signal holding exact zeros from frame ``start``."""
+    audio = np.full((round(seconds * RATE), 2), 1000, dtype=np.int16)
+    audio[start : start + frames] = 0
+    return audio
+
+
+@pytest.mark.parametrize("start", [1, 4800, 11_999, 30_000])
+def test_zeros_are_found_wherever_they_start(start):
+    notices = Monitor(SHORT).feed(dropout(start, RATE))
+    block_end = math.ceil((start + RATE) / 12_000) * 0.25
+    assert [(n.kind, n.at_s) for n in notices] == [("zeros", block_end)]
+
+
+@pytest.mark.parametrize("start", [1, 4800, 11_999])
+def test_zeros_one_frame_short_are_not_reported(start):
+    assert Monitor(SHORT).feed(dropout(start, RATE - 1)) == ()
+
+
+def test_one_long_run_of_zeros_off_the_grid_alerts_once():
+    notices = Monitor(SHORT).feed(dropout(4800, 2 * RATE))
+    assert [(n.kind, n.at_s) for n in notices] == [("zeros", 1.25)]
+
+
+def test_one_sounding_frame_breaks_a_run_of_zeros():
+    audio = dropout(4800, round(1.5 * RATE))
+    audio[40_000, 1] = 1
+    assert Monitor(SHORT).feed(audio) == ()
+
+
 def test_dc_offset_alone_is_silence():
     offset = np.full((3 * RATE, 2), 3000, dtype=np.int16)
     monitor = Monitor(SHORT)
@@ -168,8 +199,24 @@ def test_clicks_after_a_silence_alert_do_not_repeat_it():
 def test_brief_sound_within_a_silence_does_not_repeat_the_alert():
     monitor = Monitor(replace(SHORT, silence_s=10.0, first_audio_s=0.5))
     monitor.confirm_play()
-    notices = feed(monitor, blank(10.0), sound(0.75), blank(1.0))
+    notices = feed(monitor, blank(10.0), sound(1.0), blank(1.0))
     assert [(n.kind, n.at_s) for n in notices] == [("silence", 10.0)]
+
+
+def test_second_silence_is_reported_after_sound_in_short_phrases():
+    limits = replace(SHORT, silence_s=4.0, first_audio_s=2.0)
+    phrases = (sound(1.25) + blank(0.5)) * 3
+    pcm = sound(2.0) + blank(4.0) + phrases + blank(4.0)
+    assert heard(pcm, limits) == [("silence", 6.0), ("silence", 14.5)]
+
+
+def test_loud_clicks_across_blocks_do_not_repeat_the_silence_alert():
+    monitor = Monitor(replace(SHORT, first_audio_s=0.5))
+    monitor.confirm_play()
+    # 0.25 s starting just before a block ends: three loud blocks with the tail.
+    click = blank(0.249) + tone(-6.0, 0.25) + blank(0.501)
+    notices = feed(monitor, blank(4.0), click * 2, blank(5.0))
+    assert [(n.kind, n.at_s) for n in notices] == [("silence", 4.0)]
 
 
 def test_confirm_play_starts_silence_tracking():
@@ -221,8 +268,8 @@ def test_unbroken_clipping_alerts_once_however_short_the_rearm_time():
     assert heard(clipping(3.0), limits) == [("clipping", 0.25)]
 
 
-def flats_at(*starts: float) -> np.ndarray:
-    frames = to_frames(tone(-6.0, 2.0)).copy()
+def flats_at(*starts: float, seconds: float = 2.0) -> np.ndarray:
+    frames = to_frames(tone(-6.0, seconds)).copy()
     for start in starts:
         first = round(start * RATE)
         frames[first : first + 8] = 20000
@@ -236,6 +283,19 @@ def test_flat_tops_spread_over_several_blocks_are_clipping():
 
 def test_flat_tops_further_apart_than_the_window_are_not_clipping():
     assert Monitor(SHORT).feed(flats_at(0.1, 0.6, 1.35)) == ()
+
+
+@pytest.mark.parametrize("starts", [(0.2, 0.7, 1.1), (0.24, 0.6, 1.2)])
+def test_flat_tops_within_a_window_are_clipping_across_blocks(starts):
+    notices = Monitor(SHORT).feed(flats_at(*starts))
+    assert [(n.kind, n.at_s) for n in notices] == [("clipping", 1.25)]
+
+
+@pytest.mark.parametrize("shift", [0, 1, 5999, 11_993, 11_999])
+def test_flat_tops_a_whole_window_apart_are_clipping(shift):
+    first = 0.5 + shift / RATE
+    frames = flats_at(first, first + 0.5, first + 1.0, seconds=3.0)
+    assert [n.kind for n in Monitor(SHORT).feed(frames)] == ["clipping"]
 
 
 @pytest.mark.parametrize("size", [997, 12_000, 31_013])

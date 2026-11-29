@@ -14,7 +14,8 @@ import numpy as np
 from spool.levels import (
     FULL_SCALE,
     HighPass,
-    flat_topped,
+    flat_history_frames,
+    flat_top_end,
     has_full_scale,
     rms_db,
 )
@@ -48,6 +49,24 @@ class _Episode:
         return _Episode(blocks, reported or report), report
 
 
+@dataclass(frozen=True)
+class _ZeroRun:
+    """The unbroken exact zeros on both channels up to the latest frame."""
+
+    frames: int = 0
+    reported: bool = False
+
+    def step(self, block: np.ndarray, needed: int) -> tuple["_ZeroRun", bool]:
+        """The run after ``block``, and whether to report one now."""
+        sounding = np.flatnonzero(block.any(axis=1))
+        # A run that ends inside this block still includes its leading zeros.
+        frames = self.frames + int(sounding[0] if sounding.size else len(block))
+        report = not self.reported and frames >= needed
+        if not sounding.size:
+            return _ZeroRun(frames, self.reported or report), report
+        return _ZeroRun(len(block) - 1 - int(sounding[-1])), report
+
+
 class _QuietWindow:
     """Which of the latest blocks were quiet, with a running count."""
 
@@ -75,15 +94,14 @@ class Monitor:
         self._pending = np.empty((0, CHANNELS), dtype=np.int16)
         self._frames_done = 0
         self._high_pass = HighPass(limits.highpass_hz)
-        self._recent: deque[np.ndarray] = deque(
-            maxlen=_blocks_in(limits.flat_window_s, limits)
-        )
+        self._history = np.empty((0, CHANNELS), dtype=np.int16)  # for flat tops
+        self._flat_end = 0  # frames fed up to the end of the latest flat top
         self._loud_blocks = 0  # in a row, up to the latest block
         self._heard = False
-        self._sound_since_silence = False
+        self._sound_blocks = 0  # loud for longer than a click, since a silence
         self._clipping = _Episode()
-        self._unclipped_blocks = 0  # in a row with no clipping in the window
-        self._zeros = _Episode()
+        self._unclipped_blocks = 0  # in a row
+        self._zeros = _ZeroRun()
         self._lost = (_Episode(),) * CHANNELS
         self._silence = _Episode()
         self._quiet = _QuietWindow(
@@ -131,23 +149,24 @@ class Monitor:
         return [Notice(kind, at_s, message) for kind, message in found]
 
     def _check_clipping(self, block: np.ndarray) -> list[tuple[str, str]]:
-        self._recent.append(block.copy())
-        window = np.concatenate(self._recent)
-        clipped = has_full_scale(window) or flat_topped(window, self._limits)
+        limits = self._limits
+        size = flat_history_frames(limits)
+        self._history = np.concatenate((self._history, block))[-size:]
+        end = flat_top_end(self._history, limits)
+        flat_end = self._frames_done - len(self._history) + end if end else 0
+        # A flat top counts once: it stays in the history after it has passed.
+        clipped = has_full_scale(block) or flat_end > self._flat_end
+        self._flat_end = max(self._flat_end, flat_end)
         self._unclipped_blocks = 0 if clipped else self._unclipped_blocks + 1
-        # The window still shows clipping for this many blocks of clean audio.
-        lag = self._recent.maxlen - 1
-        rearm = _blocks_in(self._limits.clip_rearm_s, self._limits)
-        cleared = not clipped and self._unclipped_blocks + lag >= rearm
+        cleared = self._unclipped_blocks >= _blocks_in(limits.clip_rearm_s, limits)
         self._clipping, report = self._clipping.step(clipped, cleared, 1)
         if not report:
             return []
         return [("clipping", "the audio is clipping; this take will be flagged")]
 
     def _check_zeros(self, block: np.ndarray) -> list[tuple[str, str]]:
-        silent = not block.any()
-        needed = _blocks_in(self._limits.zeros_s, self._limits)
-        self._zeros, report = self._zeros.step(silent, not silent, needed)
+        needed = round(self._limits.zeros_s * RATE)
+        self._zeros, report = self._zeros.step(block, needed)
         if not report:
             return []
         return [("zeros", "the input is delivering exact zeros on both channels")]
@@ -178,17 +197,20 @@ class Monitor:
         limits = self._limits
         loud = loudest_db > limits.first_audio_db
         self._loud_blocks = self._loud_blocks + 1 if loud else 0
-        sustained = self._loud_blocks >= _blocks_in(limits.first_audio_s, limits)
+        needed = _blocks_in(limits.first_audio_s, limits)
         if not self._heard:
-            self._heard = sustained
+            self._heard = self._loud_blocks >= needed
             return []
         silent = self._quiet.add(loudest_db < limits.first_audio_db)
-        # A silence ends only once sustained sound has been heard as well, so
-        # that clicks on blank tape do not end it and bring the alert back.
-        self._sound_since_silence |= sustained
-        cleared = self._sound_since_silence and not silent
+        # A silence ends only once enough sound has been heard as well. Clicks
+        # do not count as sound, or they would bring the alert back.
+        click = _blocks_in(limits.click_s, limits)
+        if self._loud_blocks > click:
+            first = self._loud_blocks == click + 1  # count the whole run so far
+            self._sound_blocks += self._loud_blocks if first else 1
+        cleared = self._sound_blocks >= needed and not silent
         self._silence, report = self._silence.step(silent, cleared, 1)
         if not report:
             return []
-        self._sound_since_silence = False
+        self._sound_blocks = 0
         return [("silence", "long silence; consider stopping the recording")]

@@ -42,6 +42,7 @@ class Limits:
     flat_peak_db: float = -12.0  # flat stretches below this level are ignored
     flat_window_s: float = 1.0
     clip_rearm_s: float = 30.0  # audio without clipping that ends a clipping episode
+    click_s: float = 0.75  # loud runs no longer than this, tail included, are clicks
 
 
 def cap_seconds(tape_minutes: int | None) -> float:

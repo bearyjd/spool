@@ -6,6 +6,7 @@ from fakes import tone, zeros
 
 from spool.levels import (
     HighPass,
+    flat_top_end,
     flat_topped,
     has_full_scale,
     peak_db,
@@ -106,6 +107,26 @@ def test_long_input_is_checked_one_window_at_a_time():
 
 def test_flats_at_the_very_end_of_long_input_are_found():
     assert flat_topped(with_runs([1.05, 1.07, 1.09], seconds=1.1))
+
+
+@pytest.mark.parametrize("starts", [(0.2, 0.7, 1.1), (0.24, 0.6, 1.2)])
+def test_runs_within_a_window_are_found_across_blocks(starts):
+    assert flat_topped(with_runs(starts, seconds=2.0))
+
+
+@pytest.mark.parametrize("shift", [0, 1, 5999, 11_993, 11_999])
+def test_run_starts_up_to_a_window_apart_are_found(shift):
+    first = 0.5 + shift / RATE
+    last = first + 1.0
+    assert flat_topped(with_runs([first, first + 0.5, last], seconds=4.0))
+    too_far = last + 1 / RATE
+    assert not flat_topped(with_runs([first, first + 0.5, too_far], seconds=4.0))
+
+
+def test_flat_top_end_is_where_the_last_grouped_run_ends():
+    frames = with_runs([0.1, 0.3, 0.5, 1.8], seconds=2.0)
+    assert flat_top_end(frames) == round(0.5 * RATE) + 8
+    assert flat_top_end(with_runs([0.1, 0.3])) == 0
 
 
 def test_to_frames():
