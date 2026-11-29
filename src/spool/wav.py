@@ -118,12 +118,22 @@ def _make_consistent(descriptor: int) -> int:
     return data_bytes
 
 
+class UnsyncedError(OSError):
+    """Appended audio is all in the file, but syncing it to disk failed.
+
+    The audio must never be appended again: that would duplicate it. ``errno`` is
+    that of the failed sync.
+    """
+
+
 class WavWriter:
     """One capture segment, written unbuffered and synced every ``flush_s``.
 
     The file must not exist yet. It and its folder entry are durable once the
-    writer is made. After a failed ``append`` or any ``close``, no more audio is
-    taken; ``close`` may be repeated until it succeeds.
+    writer is made. No more audio is taken after any ``close``, or after an
+    ``append`` that did not put all its audio in the file; an ``append`` that
+    only failed to sync (``UnsyncedError``) leaves the writer open. ``close``
+    may be repeated until it succeeds.
     """
 
     def __init__(
@@ -161,21 +171,31 @@ class WavWriter:
         return _whole_frame_bytes(size) // BYTES_PER_FRAME
 
     def append(self, pcm: bytes) -> None:
+        """Add whole frames, then sync if ``flush_s`` has passed.
+
+        After an ``OSError`` of either kind, never append the same audio again:
+
+        - ``UnsyncedError``: all of ``pcm`` is in the file but may not be on
+          disk. The writer stays open for the audio that follows, and a later
+          ``append`` or ``close`` tries the sync again.
+        - any other ``OSError``: ``pcm`` is not all in the file, though part of
+          it may be. No more audio is taken; ``close`` the writer.
+
+        Raises ValueError, writing nothing, if ``pcm`` is not whole frames or
+        the writer takes no more audio.
+        """
         if not self._appendable:
             raise ValueError(f"{self._path}: this segment takes no more audio")
         if len(pcm) % BYTES_PER_FRAME:
             raise ValueError(f"{self._path}: {len(pcm)} bytes are not whole frames")
+        # Stays false unless all of pcm gets into the file: audio after part of
+        # a frame would be shifted out of place.
+        self._appendable = False
         if self.frames * BYTES_PER_FRAME + len(pcm) > MAX_DATA_BYTES:
             raise OSError(errno.EFBIG, "segment too large for a WAV", str(self._path))
-        # Stays false if the write fails: audio after part of a frame would be
-        # shifted out of place.
-        self._appendable = False
         self._write_all(pcm)
         self._appendable = True
-        started = self._now()
-        if started - self._synced_at >= self._flush_s:
-            self._fsync(self._descriptor)
-            self._synced_at = started
+        self._sync_if_due()
 
     def close(self) -> int:
         """Finish the header, make everything durable and return the frames."""
@@ -188,6 +208,16 @@ class WavWriter:
             descriptor, self._descriptor = self._descriptor, None
             os.close(descriptor)
         return self._frames
+
+    def _sync_if_due(self) -> None:
+        started = self._now()
+        if started - self._synced_at < self._flush_s:
+            return
+        try:
+            self._fsync(self._descriptor)
+        except OSError as error:
+            raise UnsyncedError(error.errno, error.strerror, str(self._path)) from error
+        self._synced_at = started
 
     def _write_all(self, content: bytes) -> None:
         rest = memoryview(content)

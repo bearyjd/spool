@@ -8,7 +8,7 @@ import wave
 import pytest
 
 from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE
-from spool.wav import WavWriter, find_stale_header, recover_wav
+from spool.wav import UnsyncedError, WavWriter, find_stale_header, recover_wav
 
 HEADER_BYTES = 44
 FLUSH_S = 2.0
@@ -184,9 +184,12 @@ def test_failed_flush_is_reported_and_tried_again(tmp_path):
     clock.time += FLUSH_S
     spy.fail_on = "file"
 
-    with pytest.raises(OSError, match="No space left"):
+    with pytest.raises(UnsyncedError, match="No space left") as raised:
         writer.append(pcm(10))
 
+    assert raised.value.errno == errno.ENOSPC
+    assert raised.value.filename == str(path)
+    assert writer.frames == 10  # all of it is in the file: not to be appended again
     spy.calls.clear()
     writer.append(pcm(10, start=10))
     assert len(spy.calls) == 1
@@ -365,6 +368,7 @@ def test_short_write_is_completed_and_enospc_propagates(tmp_path):
         writer.append(pcm(1000, start=1000))
 
     assert raised.value.errno == errno.ENOSPC
+    assert not isinstance(raised.value, UnsyncedError)
     assert writer.frames == 1500  # 2002 more bytes fitted: 500 frames and a half
     assert writer.close() == 1500
     assert read_back(path) == pcm(1500)
@@ -392,8 +396,9 @@ def test_a_write_that_makes_no_progress_is_an_error(tmp_path):
 
     writer = writer_at(tmp_path / "a.wav", write=stuck)
 
-    with pytest.raises(OSError, match="nothing was written"):
+    with pytest.raises(OSError, match="nothing was written") as raised:
         writer.append(pcm(1))
+    assert not isinstance(raised.value, UnsyncedError)
     assert len(calls) == 2
 
 
@@ -442,6 +447,10 @@ def test_audio_beyond_what_a_wav_can_describe_is_refused(tmp_path, monkeypatch):
         writer.append(pcm(1, start=10))
 
     assert raised.value.errno == errno.EFBIG
+    assert not isinstance(raised.value, UnsyncedError)
+    # Like every append that did not take all its audio, it ends the segment.
+    with pytest.raises(ValueError, match="no more audio"):
+        writer.append(b"")
     assert writer.close() == 10
     assert read_back(path) == pcm(10)
 
