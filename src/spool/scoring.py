@@ -1,6 +1,5 @@
 """Evidence about one quiet gap, turned into a confidence score and reasons."""
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median
@@ -18,6 +17,7 @@ TYPICAL_GAP_SECONDS = (5.0, 15.0)
 SIDE_STRETCH = (0.98, 1.09)  # measured sides ran up to about 8 percent long
 TIMING_FALLOFF = 0.05  # of one nominal side, outside the stretch window
 MAX_SIDE_MULTIPLE = 4
+TAPE_MINUTES_RANGE = (1.0, 600.0)
 
 BASE_SCORE = 0.30
 TYPICAL_LENGTH_SCORE = 0.20
@@ -102,8 +102,12 @@ def timing_evidence(elapsed: float, tape_minutes: float) -> Timing:
 def validate_tape_minutes(tape_minutes: float | None) -> None:
     if tape_minutes is None:
         return
-    if not math.isfinite(tape_minutes) or tape_minutes <= 0:
-        raise ValueError(f"tape minutes must be a positive number, not {tape_minutes}")
+    low, high = TAPE_MINUTES_RANGE
+    # The comparison is also false for NaN.
+    if not low <= tape_minutes <= high:
+        raise ValueError(
+            f"tape minutes must be between {low:g} and {high:g}, not {tape_minutes}"
+        )
 
 
 def _parts(evidence: Evidence) -> list[tuple[float, str]]:
@@ -152,4 +156,5 @@ def _timing_parts(evidence: Evidence) -> list[tuple[float, str]]:
 def score(evidence: Evidence) -> tuple[float, tuple[str, ...]]:
     parts = _parts(evidence)
     total = min(1.0, max(0.0, sum(points for points, _ in parts)))
-    return round(total, 3), tuple(reason for _, reason in parts)
+    reasons = tuple(f"{points:+.2f} {reason}" for points, reason in parts)
+    return round(total, 3), reasons

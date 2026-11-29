@@ -10,12 +10,12 @@ import json
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from itertools import groupby
 from pathlib import Path
 
 from spool.envelope import BLOCK_SECONDS, Block, SideDetectorError, iter_blocks
 from spool.scoring import (
     BALANCE_CONTEXT_SECONDS,
+    TAPE_MINUTES_RANGE,
     Evidence,
     balance_change,
     count_transients,
@@ -24,20 +24,17 @@ from spool.scoring import (
     timing_evidence,
     validate_tape_minutes,
 )
+from spool.timeline import (
+    PROGRAMME_WINDOW_SECONDS,
+    Span,
+    Timeline,
+    build_timeline,
+    count_blocks,
+    find_gaps,
+    programme_start,
+)
 
-QUIET_RMS_DB = -45.0  # a block is quiet when both channels are below this
-MAX_TRANSIENT_SECONDS = 1.0  # louder runs up to this long stay inside a gap
-MIN_GAP_SECONDS = 4.0
-MAX_GAP_SECONDS = 30.0  # anything longer is blank tape
-MIN_STEADY_QUIET_SECONDS = 1.5  # a gap needs one unbroken stretch this long
-MAX_INTERRUPTED_FRACTION = 0.35
-PROGRAMME_WINDOW_SECONDS = 30.0
-MIN_PROGRAMME_SECONDS = 10.0  # sustained audio needed within that window
 ERROR_EXIT = 2
-
-
-def _count(seconds: float) -> int:
-    return round(seconds / BLOCK_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -57,99 +54,39 @@ class Candidate:
 
 
 @dataclass(frozen=True)
-class _Span:
-    start: int  # block indices, end exclusive
-    end: int
+class Analysis:
+    """Everything found in one capture. Times are seconds from its start."""
 
-    def __len__(self) -> int:
-        return self.end - self.start
-
-
-@dataclass(frozen=True)
-class _Timeline:
-    blocks: tuple[Block, ...]
-    loud: tuple[bool, ...]
-    sustained: tuple[bool, ...]  # loud for too long to be a transient: programme
-
-    def programme(self, start: int, end: int) -> tuple[Block, ...]:
-        start = max(start, 0)
-        pairs = zip(self.blocks[start:end], self.sustained[start:end])
-        return tuple(block for block, is_programme in pairs if is_programme)
-
-    def has_programme(self, start: int, end: int) -> bool:
-        return len(self.programme(start, end)) >= _count(MIN_PROGRAMME_SECONDS)
-
-
-def _runs(flags: Sequence[bool]) -> list[tuple[bool, _Span]]:
-    result, start = [], 0
-    for flag, group in groupby(flags):
-        end = start + sum(1 for _ in group)
-        result.append((flag, _Span(start, end)))
-        start = end
-    return result
-
-
-def _timeline(blocks: tuple[Block, ...]) -> _Timeline:
-    loud = tuple(max(b.rms_left, b.rms_right) >= QUIET_RMS_DB for b in blocks)
-    sustained: list[bool] = []
-    for is_loud, span in _runs(loud):
-        long_enough = len(span) > _count(MAX_TRANSIENT_SECONDS)
-        sustained.extend([is_loud and long_enough] * len(span))
-    return _Timeline(blocks, loud, tuple(sustained))
-
-
-def _is_flip_like(timeline: _Timeline, gap: _Span) -> bool:
-    if not _count(MIN_GAP_SECONDS) <= len(gap) <= _count(MAX_GAP_SECONDS):
-        return False
-    inside = timeline.loud[gap.start : gap.end]
-    steadiest = max(len(span) for is_loud, span in _runs(inside) if not is_loud)
-    return (
-        steadiest >= _count(MIN_STEADY_QUIET_SECONDS)
-        and sum(inside) / len(gap) <= MAX_INTERRUPTED_FRACTION
-    )
-
-
-def _gaps(timeline: _Timeline) -> list[_Span]:
-    """Flip-like quiet stretches with programme before them.
-
-    A stretch touching either end of the file has an unknown length, and nothing
-    shows that the player switched there, so it is never proposed. At the start,
-    the demand for earlier programme already rules it out.
-    """
-    window = _count(PROGRAMME_WINDOW_SECONDS)
-    return [
-        gap
-        # Between two stretches of programme, a gap starts and ends quiet.
-        for is_programme, gap in _runs(timeline.sustained)
-        if not is_programme
-        and gap.end < len(timeline.blocks)
-        and _is_flip_like(timeline, gap)
-        and timeline.has_programme(gap.start - window, gap.start)
-    ]
+    analysed_seconds: float
+    programme_start: float | None  # side timing is counted from here
+    warnings: tuple[str, ...]
+    candidates: tuple[Candidate, ...]
 
 
 def _evidence(
-    timeline: _Timeline, gap: _Span, first_programme: int, tape_minutes: float | None
+    timeline: Timeline, gap: Span, anchor: int | None, tape_minutes: float | None
 ) -> Evidence:
-    context = _count(BALANCE_CONTEXT_SECONDS)
+    context = count_blocks(BALANCE_CONTEXT_SECONDS)
     loud = timeline.loud[gap.start : gap.end]
-    elapsed = (gap.start - first_programme) * BLOCK_SECONDS
+    timing = None
+    if tape_minutes is not None and anchor is not None and anchor < gap.start:
+        timing = timing_evidence((gap.start - anchor) * BLOCK_SECONDS, tape_minutes)
     return Evidence(
         duration=len(gap) * BLOCK_SECONDS,
         transient_count=count_transients(timeline.blocks[gap.start : gap.end], loud),
         interrupted_fraction=sum(loud) / len(gap),
         followed_by_programme=timeline.has_programme(
-            gap.end, gap.end + _count(PROGRAMME_WINDOW_SECONDS)
+            gap.end, gap.end + count_blocks(PROGRAMME_WINDOW_SECONDS)
         ),
         balance_change_db=balance_change(
             timeline.programme(gap.start - context, gap.start),
             timeline.programme(gap.end, gap.end + context),
         ),
-        timing=None if tape_minutes is None else timing_evidence(elapsed, tape_minutes),
+        timing=timing,
     )
 
 
-def _candidate(gap: _Span, evidence: Evidence) -> Candidate:
+def _candidate(gap: Span, evidence: Evidence) -> Candidate:
     start, end = gap.start * BLOCK_SECONDS, gap.end * BLOCK_SECONDS
     confidence, reasons = score(evidence)
     change = evidence.balance_change_db
@@ -168,26 +105,44 @@ def _candidate(gap: _Span, evidence: Evidence) -> Candidate:
     )
 
 
+def _analyse_blocks(
+    blocks: tuple[Block, ...], tape_minutes: float | None, warnings: tuple[str, ...]
+) -> Analysis:
+    timeline = build_timeline(blocks)
+    anchor = programme_start(timeline)
+    candidates = (
+        _candidate(gap, _evidence(timeline, gap, anchor, tape_minutes))
+        for gap in find_gaps(timeline)
+    )
+    return Analysis(
+        analysed_seconds=len(blocks) * BLOCK_SECONDS,
+        programme_start=None if anchor is None else anchor * BLOCK_SECONDS,
+        warnings=warnings,
+        candidates=tuple(sorted(candidates, key=lambda c: (-c.score, c.gap_start))),
+    )
+
+
 def propose(
     blocks: Sequence[Block], tape_minutes: float | None = None
 ) -> tuple[Candidate, ...]:
     """Rank the likely side switches in a level envelope, best first."""
     validate_tape_minutes(tape_minutes)
-    timeline = _timeline(tuple(blocks))
-    first = next((i for i, flag in enumerate(timeline.sustained) if flag), 0)
-    candidates = (
-        _candidate(gap, _evidence(timeline, gap, first, tape_minutes))
-        for gap in _gaps(timeline)
-    )
-    return tuple(sorted(candidates, key=lambda c: (-c.score, c.gap_start)))
+    return _analyse_blocks(tuple(blocks), tape_minutes, ()).candidates
+
+
+def analyse(path: str | Path, tape_minutes: float | None = None) -> Analysis:
+    """Read a WAV capture and report on it. The file is not changed."""
+    validate_tape_minutes(tape_minutes)
+    warnings: list[str] = []
+    blocks = tuple(iter_blocks(Path(path), warnings.append))
+    return _analyse_blocks(blocks, tape_minutes, tuple(warnings))
 
 
 def detect_sides(
     path: str | Path, tape_minutes: float | None = None
 ) -> tuple[Candidate, ...]:
-    """Read a capture and propose its side switches. The file is not changed."""
-    validate_tape_minutes(tape_minutes)
-    return propose(tuple(iter_blocks(Path(path))), tape_minutes)
+    """Propose the side switches in a WAV capture."""
+    return analyse(path, tape_minutes).candidates
 
 
 def _describe(rank: int, candidate: Candidate) -> str:
@@ -203,12 +158,20 @@ def _describe(rank: int, candidate: Candidate) -> str:
     return "\n".join(lines)
 
 
-def _report(candidates: tuple[Candidate, ...], as_json: bool) -> str:
+def _report(analysis: Analysis, as_json: bool) -> str:
     if as_json:
-        return json.dumps({"candidates": [asdict(c) for c in candidates]}, indent=2)
-    if not candidates:
-        return "No side switch proposed."
-    return "\n".join(_describe(rank, c) for rank, c in enumerate(candidates, start=1))
+        return json.dumps(asdict(analysis), indent=2)
+    anchor = analysis.programme_start
+    header = [
+        f"Analysed {format_time(analysis.analysed_seconds)} of audio.",
+        "Timing is counted from the first sustained programme: "
+        + ("none found" if anchor is None else format_time(anchor)),
+    ]
+    proposals = [
+        _describe(rank, candidate)
+        for rank, candidate in enumerate(analysis.candidates, start=1)
+    ]
+    return "\n".join([*header, *(proposals or ["No side switch proposed."])])
 
 
 def _tape_minutes(text: str) -> float:
@@ -216,8 +179,9 @@ def _tape_minutes(text: str) -> float:
         value = float(text)
         validate_tape_minutes(value)
     except ValueError as error:
+        low, high = TAPE_MINUTES_RANGE
         raise argparse.ArgumentTypeError(
-            f"expected a positive number of minutes, not {text!r}"
+            f"expected minutes between {low:g} and {high:g}, not {text!r}"
         ) from error
     return value
 
@@ -230,7 +194,7 @@ def _parser() -> argparse.ArgumentParser:
             "Nothing is cut or changed."
         ),
     )
-    parser.add_argument("file", type=Path, help="stereo capture to read")
+    parser.add_argument("file", type=Path, help="stereo WAV capture to read")
     parser.add_argument(
         "--tape-minutes",
         type=_tape_minutes,
@@ -244,11 +208,13 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     options = _parser().parse_args(argv)
     try:
-        candidates = detect_sides(options.file, options.tape_minutes)
+        analysis = analyse(options.file, options.tape_minutes)
     except SideDetectorError as error:
         print(f"error: {error}", file=sys.stderr)
         return ERROR_EXIT
-    print(_report(candidates, options.json))
+    for warning in analysis.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(_report(analysis, options.json))
     return 0
 
 

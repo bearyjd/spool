@@ -33,7 +33,7 @@ def test_preceding_programme_is_required():
 
 def test_following_programme_is_evidence_not_a_requirement():
     followed = propose(flip_at(60, 60))[0]
-    trailing = propose(blocks(programme(60), quiet(8), programme(2), quiet(60)))[0]
+    trailing = propose(blocks(programme(60), quiet(8), programme(3.5), quiet(60)))[0]
 
     assert followed.score > trailing.score
     assert any("little programme" in reason for reason in trailing.reasons)
@@ -63,7 +63,7 @@ def test_a_heavily_interrupted_gap_scores_lower():
 
 
 def test_balance_is_unknown_without_enough_programme_after():
-    result = propose(blocks(programme(60), quiet(8), programme(2), quiet(60)))
+    result = propose(blocks(programme(60), quiet(8), programme(3.5), quiet(60)))
 
     assert result[0].balance_change_db is None
 
@@ -126,11 +126,13 @@ def test_an_hour_of_blank_with_clicks_yields_nothing():
     assert propose(blocks(*blank), tape_minutes=60) == ()
 
 
-def test_candidates_are_immutable():
+def test_candidates_are_immutable_all_the_way_down():
     candidate = propose(flip_at(60, 60))[0]
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        candidate.score = 1.0
+    hash(candidate)  # fails if any collection inside is mutable
+    for field in dataclasses.fields(candidate):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(candidate, field.name, None)
 
 
 def test_empty_envelope_yields_nothing():

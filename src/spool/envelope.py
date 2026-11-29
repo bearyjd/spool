@@ -1,6 +1,6 @@
 """Level envelope of a capture, measured by ffmpeg in short blocks.
 
-ffmpeg only reads the input. Its output is parsed line by line, so memory use
+The input must be a WAV file. ffmpeg only reads it. Its output is parsed line by line, so memory use
 does not depend on the length of the capture.
 """
 
@@ -8,9 +8,13 @@ import math
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable, Iterator
+import warnings
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
+
+from spool.wav import StaleHeader, find_stale_header
 
 FFMPEG = "ffmpeg"
 SAMPLE_RATE = 48_000
@@ -98,12 +102,15 @@ def parse_blocks(lines: Iterable[str]) -> Iterator[Block]:
         yield _block(levels)
 
 
-def _command(executable: str, path: Path) -> list[str]:
+def _command(executable: str, path: Path, ignore_length: bool) -> list[str]:
     return [
         executable,
         "-nostdin", "-hide_banner", "-nostats", "-loglevel", "error",
         # Only ever open local files, whatever the input claims to be.
         "-protocol_whitelist", "file",
+        # Never guess the format: a playlist named .wav must not open other files.
+        "-f", "wav",
+        *(("-ignore_length", "1") if ignore_length else ()),
         "-i", f"file:{path}",
         "-map", "0:a:0",
         "-af", _FILTERS,
@@ -111,17 +118,40 @@ def _command(executable: str, path: Path) -> list[str]:
     ]
 
 
-def iter_blocks(path: Path) -> Iterator[Block]:
-    """Stream the level envelope of the first audio stream in ``path``."""
+def _check_header(path: Path) -> StaleHeader | None:
+    try:
+        return find_stale_header(path)
+    except OSError as error:
+        raise UnreadableAudioError(f"could not read audio from {path}: {error}") from error
+
+
+def _tail(errors: IO[bytes]) -> str:
+    errors.seek(0)
+    return errors.read().decode(errors="replace").strip()[-ERROR_TAIL_CHARS:]
+
+
+def iter_blocks(
+    path: Path, warn: Callable[[str], object] = warnings.warn
+) -> Iterator[Block]:
+    """Stream the level envelope of the first audio stream in ``path``.
+
+    Problems that leave a usable but doubtful result are passed to ``warn``.
+    """
     if not path.is_file():
         raise MissingFileError(f"no such file: {path}")
     executable = shutil.which(FFMPEG)
     if executable is None:
         raise MissingFfmpegError(f"{FFMPEG} was not found; install it and try again")
+    stale = _check_header(path)
+    if stale is not None:
+        warn(
+            f"the WAV header claims {stale.claimed_seconds:.2f} s of audio but the "
+            f"file holds {stale.held_seconds:.2f} s; analysing the whole file"
+        )
     # stderr goes to a file: an unread pipe could fill up and stall ffmpeg.
     with tempfile.TemporaryFile() as errors:
         with subprocess.Popen(
-            _command(executable, path),
+            _command(executable, path, ignore_length=stale is not None),
             stdout=subprocess.PIPE,
             stderr=errors,
             text=True,
@@ -136,9 +166,10 @@ def iter_blocks(path: Path) -> Iterator[Block]:
             finally:
                 if process.poll() is None:
                     process.kill()
+        detail = _tail(errors)
         if process.returncode != 0:
-            errors.seek(0)
-            detail = errors.read().decode(errors="replace").strip()[-ERROR_TAIL_CHARS:]
             raise UnreadableAudioError(f"could not read audio from {path}: {detail}")
     if count == 0:
         raise UnreadableAudioError(f"no audio found in {path}")
+    if detail:
+        warn(f"ffmpeg reported errors, so the analysis may be incomplete: {detail}")

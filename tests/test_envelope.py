@@ -1,3 +1,5 @@
+import signal
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -83,12 +85,23 @@ def test_iter_blocks_accepts_a_name_that_looks_like_a_protocol(tmp_path, monkeyp
     assert len(list(iter_blocks(Path("http:side.wav")))) == 4
 
 
-def test_iter_blocks_can_be_abandoned_early(tmp_path):
-    path = write_wav(tmp_path / "a.wav", [programme(30)])
+def test_abandoning_the_stream_kills_ffmpeg(tmp_path, monkeypatch):
+    # Long enough that ffmpeg is still blocked on its output pipe when we stop.
+    path = write_wav(tmp_path / "a.wav", [programme(300)])
+    started = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    monkeypatch.setattr(envelope.subprocess, "Popen", Recorded)
     stream = iter_blocks(path)
 
     assert next(stream).rms_left < 0
     stream.close()
+
+    assert [process.returncode for process in started] == [-signal.SIGKILL]
 
 
 def test_missing_file_is_reported(tmp_path):

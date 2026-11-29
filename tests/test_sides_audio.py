@@ -94,8 +94,11 @@ def test_lead_silence_is_not_a_flip(tmp_path):
     assert detect(tmp_path, quiet(10), programme(40)) == ()
 
 
-def test_click_before_lead_silence_is_not_programme(tmp_path):
-    assert detect(tmp_path, Seg(0.5, -25), quiet(10), programme(40)) == ()
+@pytest.mark.parametrize(("burst", "expected"), [(8, 0), (12, 1)])
+def test_audio_before_a_gap_must_be_long_enough_to_be_programme(tmp_path, burst, expected):
+    result = detect(tmp_path, programme(burst), quiet(10), programme(40))
+
+    assert len(result) == expected
 
 
 def test_end_of_file_silence_is_not_a_flip(tmp_path):
