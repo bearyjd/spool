@@ -1,0 +1,41 @@
+import dataclasses
+
+import pytest
+
+from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE, Limits, cap_seconds
+
+
+def test_cap_seconds():
+    assert cap_seconds(60) == 75 * 60 and cap_seconds(None) == 135 * 60
+    assert Limits().startup_s == 900 and Limits().silence_s == 600
+
+
+def test_audio_format():
+    assert (RATE, CHANNELS, BYTES_PER_FRAME) == (48000, 2, 4)
+
+
+def test_defaults():
+    assert dataclasses.asdict(Limits()) == {
+        "startup_s": 900.0,
+        "silence_s": 600.0,
+        "stall_s": 10.0,
+        "reconnect_s": 300.0,
+        "flush_s": 2.0,
+        "loss_bound_s": 5.0,
+        "disk_check_s": 10.0,
+        "disk_floor_bytes": 512 * 2**20,
+        "disk_warn_bytes": 2**30,
+        "disk_margin_bytes": 2**30,
+        "reserve_bytes": 16 * 2**20,
+        "first_audio_db": -55.0,
+        "first_audio_s": 3.0,
+        "dead_db": -68.0,
+        "live_db": -45.0,
+        "dead_s": 10.0,
+        "zeros_s": 1.0,
+    }
+
+
+def test_limits_are_frozen():
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        Limits().stall_s = 1.0

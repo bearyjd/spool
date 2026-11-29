@@ -1,0 +1,40 @@
+"""The audio format and every threshold and timing Spool uses."""
+
+from dataclasses import dataclass
+
+RATE = 48_000
+CHANNELS = 2
+BYTES_PER_FRAME = 4  # 16-bit stereo
+
+CAP_MARGIN_S = 15 * 60  # allowed beyond the tape length on the card
+CAP_UNKNOWN_LENGTH_S = 135 * 60
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Times are in seconds, levels in dBFS and sizes in bytes."""
+
+    startup_s: float = 900.0
+    silence_s: float = 600.0
+    stall_s: float = 10.0
+    reconnect_s: float = 300.0
+    flush_s: float = 2.0
+    loss_bound_s: float = 5.0
+    disk_check_s: float = 10.0
+    disk_floor_bytes: int = 512 * 2**20
+    disk_warn_bytes: int = 2**30
+    disk_margin_bytes: int = 2**30
+    reserve_bytes: int = 16 * 2**20
+    first_audio_db: float = -55.0
+    first_audio_s: float = 3.0
+    dead_db: float = -68.0
+    live_db: float = -45.0
+    dead_s: float = 10.0
+    zeros_s: float = 1.0
+
+
+def cap_seconds(tape_minutes: int | None) -> float:
+    """The longest capture allowed, counted from the first audio."""
+    if tape_minutes is None:
+        return float(CAP_UNKNOWN_LENGTH_S)
+    return float(tape_minutes * 60 + CAP_MARGIN_S)

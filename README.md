@@ -21,7 +21,7 @@ spool status        # see every tape's progress
 ## Side detector
 
 Proposes where an auto-reverse player switched sides in a long capture. It needs
-Python 3.11 or later and `ffmpeg`, and it never cuts or changes audio.
+Python 3.12 or later and `ffmpeg`, and it never cuts or changes audio.
 
 ```
 uv run python -m spool.sides capture.wav --tape-minutes 60   # add --json for JSON
