@@ -383,6 +383,19 @@ def test_audio_queued_before_the_gain_is_verified_is_discarded(tmp_path):
     assert [entry[0] for entry in log[:3]] == ["open", "set_db", "get_db"]
 
 
+def test_a_source_that_keeps_capturing_is_drained(tmp_path):
+    clock, log = FakeClock(), []
+    early, audio = tone(0, 0.5, hz=1000), tone(-12, 0.5)
+    live = tone(-20, 1.5, hz=300)  # outlasts DRAIN_LIMIT_S if the drain chases it
+    player = FakePlayer([Audio(audio)], clock, log=log, queued=early, live=live)
+    record, notices, take_dir = harness(tmp_path, [], clock=clock, player=player)
+    assert record.status == "complete" and notices == []
+    # What arrived during the drain is after the verified gain, so it is kept.
+    assert recorded(take_dir) == live[: len(early)] + audio
+    reads = [entry[1] for entry in log if entry[0] == "read"]
+    assert reads == [0] * 5 + [0.25] * 6
+
+
 def test_without_a_gain_queued_audio_is_kept(tmp_path):
     early, audio = tone(-20, 0.5, hz=300), tone(-12, 0.5)
     clock = FakeClock()

@@ -95,7 +95,9 @@ class FakeStream:
     """Plays the player's script. An exception in the script is raised by a read.
 
     Audio queued at open is returned first, whatever the timeout, and takes no
-    time: it was captured already.
+    time: it was captured already. Draining it with read(0) does take time, and
+    the player's ``live`` audio is captured meanwhile, joining the queue. A run
+    of read(0) calls owes only what was queued at its first call.
     """
 
     def __init__(self, player: "FakePlayer") -> None:
@@ -104,14 +106,21 @@ class FakeStream:
         self._current: Identity | None = player.identity
         self._overruns = 0
         self._queued = player.queued
+        self._owed: int | None = None  # bytes the current run of read(0) still owes
         self.closed = False
 
     def read(self, timeout_s: float) -> bytes:
         self._player.log.append(("read", timeout_s))
+        if timeout_s:
+            self._owed = None  # a timed read ends a run
+        elif self._owed is None:
+            self._owed = len(self._queued)  # a run starts: what it owes is fixed
+        if timeout_s == 0 and self._owed == 0:
+            self._owed = None  # the run is over
+            if self._queued:
+                return b""  # captured since it started: for the timed reads
         if self._queued:
-            size = round(QUEUED_READ_S * RATE) * BYTES_PER_FRAME
-            chunk, self._queued = self._queued[:size], self._queued[size:]
-            return chunk
+            return self._next_queued(timeout_s)
         script = self._player.script
         while script and isinstance(script[0], Overrun):
             script.popleft()
@@ -140,6 +149,22 @@ class FakeStream:
                 raise StreamLost("the fake player went away")
             case _:
                 raise item
+
+    def _next_queued(self, timeout_s: float) -> bytes:
+        size = round(QUEUED_READ_S * RATE) * BYTES_PER_FRAME
+        if timeout_s == 0:
+            size = min(size, self._owed)
+        chunk, self._queued = self._queued[:size], self._queued[size:]
+        if timeout_s == 0:
+            self._owed -= len(chunk)
+            self._capture_live(len(chunk))
+        return chunk
+
+    def _capture_live(self, size: int) -> None:
+        """Capture keeps pace with the drain: as much arrives as was just read."""
+        new, self._player.live = self._player.live[:size], self._player.live[size:]
+        self._player.clock.advance(len(new) / BYTES_PER_FRAME / RATE)
+        self._queued += new
 
     def _take(self, pcm: bytes, timeout_s: float, again) -> bytes:
         """At most ``timeout_s`` of the audio; the rest stays in the script."""
@@ -175,9 +200,11 @@ class FakePlayer:
         close_error: Exception | None = None,
         log: list | None = None,
         queued: bytes = b"",
+        live: bytes = b"",
     ) -> None:
         self.script = deque(script)
         self.queued = queued
+        self.live = live
         self.clock = clock
         self.identity = identity
         self.stop = stop

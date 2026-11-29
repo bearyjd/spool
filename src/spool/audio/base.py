@@ -45,11 +45,22 @@ class Stream(Protocol):
     def read(self, timeout_s: float) -> bytes:
         """Whole frames in the order captured; b"" if none arrived in time.
 
-        Capture runs from ``open``, so audio may be waiting. ``read(0)`` returns
-        at once with frames already captured, and b"" only when nothing captured
-        before the call is left to deliver, wherever the backend or the system
-        holds it. The recorder relies on this to discard the audio from before
-        the gain was verified.
+        Capture runs from ``open`` and goes on between calls, so audio may be
+        waiting. ``read(0)`` calls with no other read between them, up to the first
+        that returns b"", are a run. For the instant of its first call:
+
+        - The run returns every frame captured before then, partial periods
+          included, wherever the backend or the system holds it. No later read
+          returns one.
+        - The run then returns b"" although capture goes on. It may also return
+          some audio captured after that instant; the rest is for later reads.
+        - A call may wait for earlier audio still in flight, but the whole run
+          takes well under a second. If it cannot tell by then that all of that
+          audio has been returned, it raises StreamLost (kind "stall"): b"" is
+          never a guess.
+
+        The recorder discards a run's audio: it is from before the gain was
+        verified.
         """
         ...
 
