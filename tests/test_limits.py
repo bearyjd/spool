@@ -40,6 +40,7 @@ def test_defaults():
         "flat_runs": 3,
         "flat_peak_db": -12.0,
         "flat_window_s": 1.0,
+        "clip_rearm_s": 30.0,
     }
 
 

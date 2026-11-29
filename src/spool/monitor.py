@@ -82,6 +82,7 @@ class Monitor:
         self._heard = False
         self._sound_since_silence = False
         self._clipping = _Episode()
+        self._unclipped_blocks = 0  # in a row with no clipping in the window
         self._zeros = _Episode()
         self._lost = (_Episode(),) * CHANNELS
         self._silence = _Episode()
@@ -133,7 +134,12 @@ class Monitor:
         self._recent.append(block.copy())
         window = np.concatenate(self._recent)
         clipped = has_full_scale(window) or flat_topped(window, self._limits)
-        self._clipping, report = self._clipping.step(clipped, not clipped, 1)
+        self._unclipped_blocks = 0 if clipped else self._unclipped_blocks + 1
+        # The window still shows clipping for this many blocks of clean audio.
+        lag = self._recent.maxlen - 1
+        rearm = _blocks_in(self._limits.clip_rearm_s, self._limits)
+        cleared = not clipped and self._unclipped_blocks + lag >= rearm
+        self._clipping, report = self._clipping.step(clipped, cleared, 1)
         if not report:
             return []
         return [("clipping", "the audio is clipping; this take will be flagged")]
@@ -155,8 +161,9 @@ class Monitor:
         for channel, episode in enumerate(self._lost):
             dead = levels[channel] < limits.dead_db or not block[:, channel].any()
             other_live = levels[1 - channel] > limits.live_db
-            # A pause on the other channel says nothing about a dead one: its
-            # time is neither counted nor lost until it shows signal again.
+            # While both channels are quiet the time is held: starting again at
+            # every pause would hide a dead channel in speech. Signal on this
+            # channel restarts the time and ends the episode.
             report = False
             if other_live or not dead:
                 episode, report = episode.step(dead, not dead, needed)

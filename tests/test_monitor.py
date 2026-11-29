@@ -193,11 +193,32 @@ def test_one_full_scale_sample_alerts():
     assert [(n.kind, n.at_s) for n in notices] == [("clipping", 0.75)]
 
 
-def test_clipping_alert_rearms_after_a_clean_window():
-    still_the_same = clipping(0.5) + sound(0.5) + clipping(0.5)
-    assert heard(still_the_same) == [("clipping", 0.25)]
-    separate = clipping(0.5) + sound(1.5) + clipping(0.5)
-    assert heard(separate) == [("clipping", 0.25), ("clipping", 2.25)]
+def test_clipped_bursts_close_together_alert_once():
+    burst_then_clean = clipping(0.5) + sound(5.0)
+    pcm = burst_then_clean * 2 + clipping(0.5)
+    assert heard(pcm, Limits()) == [("clipping", 0.25)]
+
+
+@pytest.mark.parametrize(
+    ("clean_s", "expected"),
+    [(2.75, [0.25]), (3.0, [0.25, 3.75]), (4.0, [0.25, 4.75])],
+)
+def test_clipping_alerts_again_only_after_a_long_enough_clean_stretch(
+    clean_s, expected
+):
+    pcm = clipping(0.5) + sound(clean_s) + clipping(0.5)
+    notices = heard(pcm, replace(SHORT, clip_rearm_s=3.0))
+    assert notices == [("clipping", at_s) for at_s in expected]
+
+
+def test_every_clipped_burst_restarts_the_clean_time():
+    pcm = (clipping(0.5) + sound(2.0)) * 3
+    assert heard(pcm, replace(SHORT, clip_rearm_s=3.0)) == [("clipping", 0.25)]
+
+
+def test_unbroken_clipping_alerts_once_however_short_the_rearm_time():
+    limits = replace(SHORT, clip_rearm_s=0.25)
+    assert heard(clipping(3.0), limits) == [("clipping", 0.25)]
 
 
 def flats_at(*starts: float) -> np.ndarray:
