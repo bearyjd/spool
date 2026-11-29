@@ -169,6 +169,7 @@ class _Capture:
             return end
         stream = self._stream
         try:
+            asked_at = self._deps.now()
             chunk = stream.read(READ_TIMEOUT_S)
             read_at = self._deps.now()
             foreign = bool(chunk) and stream.current_identity() != stream.identity
@@ -176,7 +177,7 @@ class _Capture:
             return self._fault(error)
         if foreign:
             return moved("the audio stream moved away from the player")
-        self._take_in(chunk, read_at)
+        self._take_in(chunk, read_at, read_at - asked_at)
         return self._deadline() or self._check_open() or self._stall(chunk)
 
     def _stop(self) -> End | None:
@@ -245,8 +246,12 @@ class _Capture:
         self._note(Notice("resumed", self._seconds, message))
         self._take_in(chunk, read_at)
 
-    def _take_in(self, chunk: bytes, read_at: float) -> None:
-        """Store a pass's audio (possibly none) and run the checks on it."""
+    def _take_in(self, chunk: bytes, read_at: float, waited_s: float = 0.0) -> None:
+        """Store a pass's audio (possibly none) and run the checks on it.
+
+        ``waited_s`` is how long its read took; it says nothing of a segment's
+        first audio.
+        """
         before_s = self._seconds
         if self._first_audio_at is None and self._deps.play_confirmed():
             self._monitor.confirm_play()
@@ -257,7 +262,7 @@ class _Capture:
         frames = to_frames(chunk)
         self._frames += len(frames)
         if chunk:
-            self._time_audio(len(frames), read_at)
+            self._time_audio(len(frames), read_at, waited_s)
         elif self._dropout is not None:
             self._dropout = self._dropout.empty(read_at)
         for notice in self._monitor.feed(frames):
@@ -271,14 +276,14 @@ class _Capture:
         if chunk:
             _tell(self._deps.show, self._seconds, peak_db(frames))
 
-    def _time_audio(self, frames: int, read_at: float) -> None:
+    def _time_audio(self, frames: int, read_at: float, waited_s: float) -> None:
         """Note when audio arrived, and whether the segment keeps up with time."""
         self._alive_at = self._accepted_at = read_at
         if self._dropout is None:  # the segment's first bytes
             self._dropout = Dropout(read_at, read_at)
             return
         self._dropout, notices = self._dropout.accept(
-            read_at, frames, self._limits, self._seconds
+            read_at, waited_s, frames, self._limits, self._seconds
         )
         for notice in notices:
             self._note(notice)

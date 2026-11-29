@@ -20,8 +20,10 @@ if TYPE_CHECKING:
 READ_TIMEOUT_S = 0.25
 DRAIN_LIMIT_S = 1.0  # waiting audio is discarded within this, or arming fails
 POLL_S = 1.0  # how often an absent player is looked for
-# How long a shortfall must go on, in time and in audio, before it means loss.
+# How much audio read as it came must still be short before that means loss.
 DROPOUT_CONFIRM_S = 1.0
+# A read that waited at least this share of its audio's length found none queued.
+CAUGHT_UP_SHARE = 0.5
 
 # How each kind of stream loss but a stall is described.
 LOSSES = {
@@ -302,9 +304,10 @@ class Dropout:
     them.
 
     A shortfall may only be late audio that is still waiting to be read, so it
-    means loss once capture has caught up: it goes on over later reads that take
-    as long as their audio, or reads come back empty and capture is then stopped.
-    Waiting audio is read much faster than that, and ends the shortfall.
+    means loss once capture has caught up: it goes on over later reads that had
+    to wait for their audio, or reads come back empty and capture is then
+    stopped. Waiting audio comes at once, however long the pass around its read
+    takes, and ends the shortfall.
     """
 
     started_at: float
@@ -312,7 +315,7 @@ class Dropout:
     frames: int = 0
     reported: bool = False
     short_from_s: float | None = None  # take time at which a shortfall first showed
-    held_s: float = 0.0  # how long it has gone on since, in both time and audio
+    held_s: float = 0.0  # audio since then from reads that had to wait for it
     empty_at: float | None = None  # the last empty read since the latest audio
 
     def _shortfall(self, until: float, limits: Limits) -> float | None:
@@ -333,9 +336,12 @@ class Dropout:
         return replace(self, reported=True), (Notice("dropout", first_s, message),)
 
     def accept(
-        self, now: float, frames: int, limits: Limits, at_s: float
+        self, now: float, waited_s: float, frames: int, limits: Limits, at_s: float
     ) -> tuple["Dropout", tuple[Notice, ...]]:
-        """The state after more audio, and the notice if loss now shows."""
+        """The state after more audio, and the notice if loss now shows.
+
+        ``waited_s`` is how long the read that returned it took.
+        """
         total = self.frames + frames
         seen = replace(self, latest_at=now, frames=total, empty_at=None)
         if seen._shortfall(now, limits) is None:
@@ -343,8 +349,10 @@ class Dropout:
         if self.short_from_s is None:
             # This may be the first of the late audio: later reads will tell.
             return replace(seen, short_from_s=at_s), ()
-        # Neither a slow pass nor a quick run of waiting audio counts for much.
-        held_s = self.held_s + min(now - self.latest_at, frames / RATE)
+        audio_s = frames / RATE
+        if waited_s < audio_s * CAUGHT_UP_SHARE:
+            return seen, ()  # it was queued: more may be
+        held_s = self.held_s + audio_s
         seen = replace(seen, held_s=held_s)
         if held_s < DROPOUT_CONFIRM_S:
             return seen, ()

@@ -16,12 +16,15 @@ def kinds(notices):
     return [notice.kind for notice in notices]
 
 
-def slow_passes(clock, delays):
-    """A ``show`` that holds the loop up once for each audio time in ``delays``."""
+def slow_passes(clock, delays, every=0.0):
+    """A ``show`` that holds the loop up once for each audio time in ``delays``.
+
+    Every other pass is held up for ``every``.
+    """
     waiting = dict(delays)
 
     def show(seconds, peak):
-        clock.advance(waiting.pop(seconds, 0.0))
+        clock.advance(waiting.pop(seconds, every))
 
     return show
 
@@ -58,6 +61,50 @@ def test_an_end_right_after_a_slow_pass_is_not_a_dropout(tmp_path, backlog):
         tmp_path, [Audio(HALF), *backlog], clock=clock, show=show, limits=limits
     )
     assert "dropout" not in kinds(notices) and "possible_dropout" not in record.flags
+
+
+@pytest.mark.parametrize("fault", [[], [Lost()]], ids=["stop", "fault"])
+@pytest.mark.parametrize(
+    ("every", "read_s"), [(0.001, 0.0), (0.0, 0.001)], ids=["pass", "read"]
+)
+def test_an_end_while_catching_up_takes_time_is_not_a_dropout(
+    tmp_path, fault, every, read_s
+):
+    # Two reads of the waiting audio, neither of them instant.
+    clock = FakeClock()
+    show = slow_passes(clock, {0.5: 2.8}, every)
+    script = [Audio(HALF), Late(tone(-12, 0.5), read_s), *fault]
+    record, notices, _ = harness(
+        tmp_path,
+        script,
+        clock=clock,
+        show=show,
+        limits=Limits(reconnect_s=2.0),
+    )
+    assert "dropout" not in kinds(notices) and "possible_dropout" not in record.flags
+
+
+def test_a_backlog_read_between_busy_passes_is_not_a_dropout(tmp_path):
+    clock = FakeClock()
+    # 4 s are waiting after the long pass, and 0.15 s more after each later one:
+    # longer than half a read, so only the read itself shows the audio was queued.
+    show = slow_passes(clock, {0.5: 4.0}, every=0.15)
+    script = [Audio(HALF), Late(tone(-12, 9.75)), Audio(tone(-12, 1.0))]
+    record, notices, _ = harness(
+        tmp_path, script, clock=clock, show=show, limits=Limits()
+    )
+    assert notices == [] and record.flags == ()
+
+
+def test_a_loss_is_reported_when_busy_passes_shorten_the_reads(tmp_path):
+    clock = FakeClock()
+    show = slow_passes(clock, {}, every=0.1)
+    # Caught up again, each read waits only for what the pass did not cover.
+    script = [Audio(HALF), Stall(3.0), Late(tone(-12, 4.0), read_s=0.15)]
+    record, notices, _ = harness(
+        tmp_path, script, clock=clock, show=show, limits=Limits()
+    )
+    assert kinds(notices) == ["dropout"] and record.flags == ("possible_dropout",)
 
 
 def test_a_stop_as_delayed_audio_starts_to_arrive_is_not_a_dropout(tmp_path):

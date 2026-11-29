@@ -48,9 +48,10 @@ class Audio:
 
 @dataclass(frozen=True)
 class Late:
-    """Audio captured already, delivered without time passing."""
+    """Audio captured already, delivered without waiting for it to play."""
 
     pcm: bytes
+    read_s: float = 0.0  # how long each read of it takes
 
 
 @dataclass(frozen=True)
@@ -145,9 +146,12 @@ class FakeStream:
             case Audio(pcm):
                 self._current = self.identity
                 return self._take(pcm, timeout_s, Audio)
-            case Late(pcm):
+            case Late(pcm, read_s):
                 self._current = self.identity
-                return self._take(pcm, timeout_s, Late, paced=False)
+                self._player.clock.advance(read_s)
+                return self._take(
+                    pcm, timeout_s, lambda rest: Late(rest, read_s), paced=False
+                )
             case Moved(to, pcm):
                 self._current = to
                 return self._take(pcm, timeout_s, lambda rest: Moved(to, rest))

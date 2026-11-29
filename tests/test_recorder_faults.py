@@ -546,12 +546,12 @@ def test_drift_within_tolerance_is_not_a_dropout(tmp_path):
 
 
 def test_late_but_complete_audio_is_not_a_dropout(tmp_path):
-    # A slow pass, shorter than the delay that is tolerated.
-    held_up = tone(-12, 1.5)
-    script = [Audio(FIRST), Stall(1.5), Late(held_up), Audio(tone(-12, 2.0))]
+    # Delayed for longer than the jitter that is tolerated.
+    held_up = tone(-12, 3.0)
+    script = [Audio(FIRST), Stall(3.0), Late(held_up), Audio(tone(-12, 2.0))]
     record, notices, _ = run(tmp_path, script, limits=Limits())
     assert notices == [] and record.flags == ()
-    assert record.segments[0].frames == 4 * RATE
+    assert record.segments[0].frames == round(5.5 * RATE)
 
 
 def test_an_outage_between_segments_is_not_a_dropout(tmp_path):
