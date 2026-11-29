@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from spool.wav import StaleHeader, find_stale_header
+from spool.wav import (
+    HeaderProblem,
+    OverclaimingHeader,
+    StaleHeader,
+    find_header_problem,
+)
 
 FFMPEG = "ffmpeg"
 SAMPLE_RATE = 48_000
@@ -118,11 +123,24 @@ def _command(executable: str, path: Path, ignore_length: bool) -> list[str]:
     ]
 
 
-def _check_header(path: Path) -> StaleHeader | None:
+def _check_header(path: Path) -> HeaderProblem | None:
     try:
-        return find_stale_header(path)
+        return find_header_problem(path)
     except OSError as error:
         raise UnreadableAudioError(f"could not read audio from {path}: {error}") from error
+
+
+def _header_warning(problem: HeaderProblem) -> str:
+    claimed = f"the WAV header claims {problem.claimed_seconds:.2f} s"
+    if isinstance(problem, OverclaimingHeader):
+        return (
+            f"{claimed}, file holds {problem.held_seconds:.2f} s; "
+            "the capture may be cut off or unfinalised"
+        )
+    return (
+        f"{claimed} of audio but the file holds {problem.held_seconds:.2f} s; "
+        "analysing the whole file"
+    )
 
 
 def _tail(errors: IO[bytes]) -> str:
@@ -142,16 +160,13 @@ def iter_blocks(
     executable = shutil.which(FFMPEG)
     if executable is None:
         raise MissingFfmpegError(f"{FFMPEG} was not found; install it and try again")
-    stale = _check_header(path)
-    if stale is not None:
-        warn(
-            f"the WAV header claims {stale.claimed_seconds:.2f} s of audio but the "
-            f"file holds {stale.held_seconds:.2f} s; analysing the whole file"
-        )
+    problem = _check_header(path)
+    if problem is not None:
+        warn(_header_warning(problem))
     # stderr goes to a file: an unread pipe could fill up and stall ffmpeg.
     with tempfile.TemporaryFile() as errors:
         with subprocess.Popen(
-            _command(executable, path, ignore_length=stale is not None),
+            _command(executable, path, ignore_length=isinstance(problem, StaleHeader)),
             stdout=subprocess.PIPE,
             stderr=errors,
             text=True,

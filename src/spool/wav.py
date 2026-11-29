@@ -1,8 +1,8 @@
 """Check a WAV header's idea of the audio length against the file itself.
 
 A capture that is still being written, or was cut off, can claim less audio
-than it holds. Extra chunks after the audio are a different, healthy case, and
-must not be read as audio.
+than it holds, or more. Extra chunks after the audio are a different, healthy
+case, and must not be read as audio.
 """
 
 import os
@@ -21,6 +21,17 @@ PRINTABLE = range(0x20, 0x7F)
 class StaleHeader:
     claimed_seconds: float
     held_seconds: float
+
+
+@dataclass(frozen=True)
+class OverclaimingHeader:
+    """A header that claims more audio than the file holds."""
+
+    claimed_seconds: float
+    held_seconds: float
+
+
+HeaderProblem = StaleHeader | OverclaimingHeader
 
 
 def _chunk_at(file: BinaryIO, position: int) -> tuple[bytes, int] | None:
@@ -45,7 +56,7 @@ def _only_chunks_follow(file: BinaryIO, position: int, length: int) -> bool:
     return True
 
 
-def _inspect(file: BinaryIO, length: int) -> StaleHeader | None:
+def _inspect(file: BinaryIO, length: int) -> HeaderProblem | None:
     header = file.read(RIFF_HEADER_BYTES)
     if header[:4] != b"RIFF" or header[8:] != b"WAVE":
         return None
@@ -57,19 +68,33 @@ def _inspect(file: BinaryIO, length: int) -> StaleHeader | None:
             file.seek(body + BYTE_RATE_OFFSET)
             byte_rate = int.from_bytes(file.read(4), "little")
         elif name == b"data":
-            end = body + size + size % 2
-            if byte_rate == 0 or _only_chunks_follow(file, end, length):
+            if byte_rate == 0:
                 return None
-            return StaleHeader(size / byte_rate, (length - body) / byte_rate)
+            claimed, held = size / byte_rate, (length - body) / byte_rate
+            if size > length - body:  # a missing pad byte alone is not short
+                return OverclaimingHeader(claimed, held)
+            if _only_chunks_follow(file, body + size + size % 2, length):
+                return None
+            return StaleHeader(claimed, held)
         position = body + size + size % 2
     return None
 
 
-def find_stale_header(path: Path) -> StaleHeader | None:
-    """Describe a header that claims less audio than the file goes on to hold.
+def find_header_problem(path: Path) -> HeaderProblem | None:
+    """Describe how a header's audio length disagrees with the file.
 
     Returns None for a sound header, and for anything this cannot parse: ffmpeg
     reports those itself. Raises OSError if the file cannot be read.
     """
     with path.open("rb") as file:
         return _inspect(file, os.fstat(file.fileno()).st_size)
+
+
+def find_stale_header(path: Path) -> StaleHeader | None:
+    """Describe a header that claims less audio than the file goes on to hold.
+
+    Returns None otherwise, including for a header that claims too much: that one
+    hides nothing from readers. Raises OSError if the file cannot be read.
+    """
+    problem = find_header_problem(path)
+    return problem if isinstance(problem, StaleHeader) else None

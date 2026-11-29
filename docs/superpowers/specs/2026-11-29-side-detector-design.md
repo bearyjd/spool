@@ -34,9 +34,13 @@ Three tapes on one player, levels after a roughly 20 Hz high-pass.
 ## Input
 The input must be a WAV file; the format is never guessed. If the header claims
 less audio than the file holds (a capture cut short or still being written), the
-whole file is analysed and a warning says so. Extra chunks after the audio are
-not read as audio. Errors ffmpeg reports while still succeeding become warnings.
-The report gives the analysed duration, to the nearest 0.25 s block.
+whole file is analysed and a warning says so. If it claims more than the file
+holds, what is there is analysed and a warning gives both lengths and says the
+capture may be cut off or unfinalised, so a partial analysis is not presented as
+complete. A whole file whose header holds a placeholder length gets the same
+warning. Extra chunks after the audio are not read as audio. Errors ffmpeg
+reports while still succeeding become warnings. The report gives the analysed
+duration, to the nearest 0.25 s block.
 
 ## Method
 ffmpeg high-passes at 20 Hz and reports RMS and peak per channel for each
