@@ -7,11 +7,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 
-def fsync_dir(path: Path) -> None:
+def fsync_dir(path: Path, fsync: Callable[[int], object] | None = None) -> None:
     """Make the folder's entries (new and renamed files) durable."""
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(descriptor)
+        (fsync or os.fsync)(descriptor)
     finally:
         os.close(descriptor)
 

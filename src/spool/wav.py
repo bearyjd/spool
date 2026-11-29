@@ -1,15 +1,31 @@
-"""Check a WAV header's idea of the audio length against the file itself.
+"""WAV files: writing capture segments that survive a crash, and checking headers.
+
+A segment being captured has a header claiming no audio until it is closed or
+recovered; the audio is in the file as soon as it has been appended.
 
 A capture that is still being written, or was cut off, can claim less audio
 than it holds. Extra chunks after the audio are a different, healthy case, and
 must not be read as audio.
 """
 
+import errno
 import os
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
+
+from spool.fsutil import fsync_dir
+from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE
+
+# The only layout a segment has: RIFF, a 16-byte "fmt " chunk, then "data".
+HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
+RIFF_OVERHEAD = HEADER.size - 8  # what the RIFF size counts besides the audio
+FMT_BYTES = 16
+PCM_FORMAT = 1
+BITS_PER_SAMPLE = BYTES_PER_FRAME // CHANNELS * 8
+MAX_DATA_BYTES = (0xFFFFFFFF - RIFF_OVERHEAD) // BYTES_PER_FRAME * BYTES_PER_FRAME
 
 RIFF_HEADER_BYTES = 12
 CHUNK_HEADER = struct.Struct("<4sI")
@@ -73,3 +89,147 @@ def find_stale_header(path: Path) -> StaleHeader | None:
     """
     with path.open("rb") as file:
         return _inspect(file, os.fstat(file.fileno()).st_size)
+
+
+def _header(data_bytes: int) -> bytes:
+    return HEADER.pack(
+        b"RIFF", RIFF_OVERHEAD + data_bytes, b"WAVE",
+        b"fmt ", FMT_BYTES, PCM_FORMAT, CHANNELS, RATE,
+        RATE * BYTES_PER_FRAME, BYTES_PER_FRAME, BITS_PER_SAMPLE,
+        b"data", data_bytes,
+    )  # fmt: skip
+
+
+def _fixed_fields(header: bytes) -> bytes:
+    """Everything in a header except the two sizes."""
+    return header[:4] + header[8:-4]
+
+
+def _whole_frame_bytes(file_size: int) -> int:
+    return (file_size - HEADER.size) // BYTES_PER_FRAME * BYTES_PER_FRAME
+
+
+def _make_consistent(descriptor: int) -> int:
+    """Drop a trailing partial frame and patch the header; return the audio bytes."""
+    data_bytes = _whole_frame_bytes(os.fstat(descriptor).st_size)
+    os.ftruncate(descriptor, HEADER.size + data_bytes)
+    if os.pwrite(descriptor, _header(data_bytes), 0) != HEADER.size:
+        raise OSError(errno.EIO, "the WAV header was only partly written")
+    return data_bytes
+
+
+class WavWriter:
+    """One capture segment, written unbuffered and synced every ``flush_s``.
+
+    The file must not exist yet. It and its folder entry are durable once the
+    writer is made. After a failed ``append`` or any ``close``, no more audio is
+    taken; ``close`` may be repeated until it succeeds.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        now: Callable[[], float],
+        flush_s: float,
+        fsync: Callable[[int], object] = os.fsync,
+        write: Callable[[int, bytes], int] = os.write,
+    ) -> None:
+        self._path, self._now, self._flush_s = path, now, flush_s
+        self._fsync, self._write = fsync, write
+        self._frames = 0  # kept once the file is closed
+        self._appendable = True
+        self._descriptor: int | None = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666
+        )
+        try:
+            self._write_all(_header(0))
+            self._fsync(self._descriptor)
+            fsync_dir(path.parent, self._fsync)
+        except BaseException:
+            # Made just now and holding no audio.
+            os.close(self._descriptor)
+            path.unlink(missing_ok=True)
+            raise
+        self._synced_at = now()
+
+    @property
+    def frames(self) -> int:
+        """Whole frames in the file."""
+        if self._descriptor is None:
+            return self._frames
+        size = os.fstat(self._descriptor).st_size
+        return _whole_frame_bytes(size) // BYTES_PER_FRAME
+
+    def append(self, pcm: bytes) -> None:
+        if not self._appendable:
+            raise ValueError(f"{self._path}: this segment takes no more audio")
+        if len(pcm) % BYTES_PER_FRAME:
+            raise ValueError(f"{self._path}: {len(pcm)} bytes are not whole frames")
+        if self.frames * BYTES_PER_FRAME + len(pcm) > MAX_DATA_BYTES:
+            raise OSError(errno.EFBIG, "segment too large for a WAV", str(self._path))
+        # Stays false if the write fails: audio after part of a frame would be
+        # shifted out of place.
+        self._appendable = False
+        self._write_all(pcm)
+        self._appendable = True
+        started = self._now()
+        if started - self._synced_at >= self._flush_s:
+            self._fsync(self._descriptor)
+            self._synced_at = started
+
+    def close(self) -> int:
+        """Finish the header, make everything durable and return the frames."""
+        self._appendable = False
+        if self._descriptor is not None:
+            data_bytes = _make_consistent(self._descriptor)
+            self._fsync(self._descriptor)
+            fsync_dir(self._path.parent, self._fsync)
+            self._frames = data_bytes // BYTES_PER_FRAME
+            descriptor, self._descriptor = self._descriptor, None
+            os.close(descriptor)
+        return self._frames
+
+    def _write_all(self, content: bytes) -> None:
+        rest = memoryview(content)
+        while rest:
+            written = self._write(self._descriptor, rest)
+            if written <= 0:
+                raise OSError(errno.EIO, "nothing was written", str(self._path))
+            rest = rest[written:]
+
+
+def _check_segment(path: Path) -> tuple[int, bool]:
+    """A segment's bytes of whole frames, and whether the file already says so.
+
+    Raises ValueError if the header is not the writer's. Only reads.
+    """
+    with path.open("rb") as file:
+        header = file.read(HEADER.size)
+        size = os.fstat(file.fileno()).st_size
+    own = _fixed_fields(_header(0))
+    if len(header) != HEADER.size or _fixed_fields(header) != own:
+        raise ValueError(f"{path}: not a segment written by Spool")
+    data_bytes = _whole_frame_bytes(size)
+    if data_bytes > MAX_DATA_BYTES:
+        raise ValueError(f"{path}: too large for a WAV segment")
+    consistent = size == HEADER.size + data_bytes and header == _header(data_bytes)
+    return data_bytes, consistent
+
+
+def recover_wav(path: Path, fsync: Callable[[int], object] = os.fsync) -> int:
+    """Finish an unfinished segment after a crash and return its frames.
+
+    Only for segments that were never closed successfully: all that follows the
+    header is taken to be audio. A consistent file is synced but not written to.
+    Raises ValueError, leaving the file alone, if the header is not the writer's.
+    """
+    data_bytes, consistent = _check_segment(path)
+    descriptor = os.open(path, os.O_RDONLY if consistent else os.O_RDWR)
+    try:
+        if not consistent:
+            _make_consistent(descriptor)
+        # Even if nothing changed: an earlier sync may have failed.
+        fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return data_bytes // BYTES_PER_FRAME
