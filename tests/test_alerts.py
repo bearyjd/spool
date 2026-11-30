@@ -3,15 +3,25 @@
 Every program is a spy: nothing is notified or played.
 """
 
+import contextlib
 import io
+import logging
+import os
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from spool import alerts
-from spool.alerts import Alerter, required_programs, spawn_detached
+from spool.alerts import (
+    Alerter,
+    host_programs,
+    required_programs,
+    spawn_detached,
+)
 from spool.notice import Notice
 
 NOTICE = Notice("disk_low", 754.9, "-the disk is running out")
@@ -21,6 +31,17 @@ NOTIFY = [
 ]  # fmt: skip
 SOUND = ["canberra-gtk-play", "--id=dialog-warning"]
 PROMPTLY_S = 2.0  # far above the wait for output, far below a hung write
+SOURCES = Path(alerts.__file__).parents[1]
+# Alerts a standard output nobody reads, then ends. Its spawn starts nothing.
+UNREAD = """
+import sys
+
+from spool.alerts import Alerter
+from spool.notice import Notice
+
+alert = Alerter(sys.stdout, lambda argv: None, in_container=False)
+alert(Notice("disk_low", 1.0, "x" * 1_000_000))
+"""
 
 
 class Broken(io.StringIO):
@@ -122,18 +143,74 @@ def test_alert_never_blocks_on_a_paused_terminal():
         out.released.set()
 
 
+def _join_new_threads(before: set[threading.Thread]) -> None:
+    for thread in set(threading.enumerate()) - before:
+        thread.join(PROMPTLY_S)
+
+
 def test_printing_resumes_when_the_terminal_does():
     out = Paused()
     alert = Alerter(out, lambda argv: None, in_container=False)
     before = set(threading.enumerate())
     alert(NOTICE)
     out.released.set()
-    for thread in set(threading.enumerate()) - before:
-        thread.join(PROMPTLY_S)
+    _join_new_threads(before)
 
     alert(Notice("resumed", 3600.0, "capture resumed"))
 
     assert out.getvalue().endswith("ALERT 1:00:00  capture resumed\n")
+
+
+def test_a_stuck_write_does_not_change_how_the_program_ends():
+    unread, write_end = os.pipe()  # kept open, so the write stays stuck
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", UNREAD],
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONPATH": str(SOURCES)},
+            timeout=30,
+            check=False,
+        )
+    finally:
+        os.close(write_end)
+        os.close(unread)
+
+    assert child.returncode == 0, child.stderr.decode(errors="replace")
+
+
+def test_alert_to_a_file_follows_earlier_output_and_is_written_whole(
+    tmp_path, monkeypatch
+):
+    write = os.write
+    monkeypatch.setattr(alerts.os, "write", lambda fd, data: write(fd, data[:5]))
+    path = tmp_path / "terminal"
+
+    with path.open("w", encoding="ascii") as out:
+        out.write("before\n")  # still in the stream's buffer
+        before = set(threading.enumerate())
+        Alerter(out, lambda argv: None, False)(Notice("resumed", 1.0, "caf\u00e9"))
+        _join_new_threads(before)
+
+    assert path.read_text() == "before\nALERT 0:00:01  caf?\n"
+
+
+def test_alert_never_raises_when_the_pipe_is_broken(caplog):
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    out = open(write_end, "w")  # noqa: SIM115 - closing it fails, see below
+    out.write("never read")
+    started, before = [], set(threading.enumerate())
+
+    try:
+        Alerter(out, started.append, in_container=False)(NOTICE)
+        _join_new_threads(before)
+    finally:
+        with contextlib.suppress(BrokenPipeError):
+            out.close()
+
+    assert started == [NOTIFY, SOUND]
+    assert "could not be printed" in caplog.text
 
 
 def test_alert_never_raises_when_no_thread_can_start(monkeypatch):
@@ -151,7 +228,8 @@ def test_alert_never_raises_when_no_thread_can_start(monkeypatch):
 class SpyProcess:
     """Stands in for ``Popen``; its ``wait`` returns only when released."""
 
-    def __init__(self) -> None:
+    def __init__(self, status: int = 0) -> None:
+        self.status = status
         self.calls: list[tuple] = []
         self.waiting = threading.Event()
         self.released = threading.Event()
@@ -163,7 +241,7 @@ class SpyProcess:
     def wait(self) -> int:
         self.waiting.set()
         self.released.wait(30)
-        return 0
+        return self.status
 
 
 def test_spawned_alerts_are_detached_and_reaped_without_waiting(monkeypatch):
@@ -191,6 +269,44 @@ def test_spawned_alerts_are_detached_and_reaped_without_waiting(monkeypatch):
         spy.released.set()
 
 
+@pytest.mark.parametrize("argv", [SOUND, ["distrobox-host-exec", *SOUND]])
+@pytest.mark.parametrize("status", [1, 127, -9])
+def test_a_failed_alert_program_is_logged_by_name(argv, status, monkeypatch, caplog):
+    _reap_one(argv, status, monkeypatch)
+
+    assert caplog.record_tuples == [
+        (
+            "spool.alerts",
+            logging.WARNING,
+            f"the alert program canberra-gtk-play failed (exit status {status})",
+        )
+    ]
+
+
+def test_a_successful_alert_program_is_not_logged(monkeypatch, caplog):
+    _reap_one(SOUND, 0, monkeypatch)
+
+    assert caplog.record_tuples == []
+
+
+def _reap_one(argv, status, monkeypatch) -> None:
+    """Spawn a spy that ends with ``status`` and wait until it is reaped."""
+    spy = SpyProcess(status)
+    spy.released.set()
+    monkeypatch.setattr(alerts.subprocess, "Popen", spy)
+    before = set(threading.enumerate())
+
+    spawn_detached(argv)
+
+    _join_new_threads(before)
+    assert spy.waiting.is_set()
+
+
 def test_required_programs():
     assert required_programs(False) == ("notify-send", "canberra-gtk-play")
     assert required_programs(True) == ("distrobox-host-exec",)
+
+
+def test_host_programs():
+    assert host_programs(False) == ()
+    assert host_programs(True) == ("notify-send", "canberra-gtk-play")

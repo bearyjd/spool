@@ -1,5 +1,6 @@
 """Preflight names everything that stops a take, and never touches the volume."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,21 @@ def found(name: str) -> str:
     return f"/usr/bin/{name}"
 
 
+class HostSpy:
+    """Stands in for ``subprocess.run``: nothing is started on any host."""
+
+    def __init__(self, **outcomes: int | Exception) -> None:
+        self.outcomes = outcomes  # by program name; one not named is present
+        self.calls: list[tuple] = []
+
+    def __call__(self, argv, **options):
+        self.calls.append((argv, options))
+        outcome = self.outcomes.get(argv[-1], 0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return subprocess.CompletedProcess(argv, outcome)
+
+
 def run(player=None, *, free=NEEDED, required=(), which=found, clock=None, **options):
     clock = clock or FakeClock()
     player = player or FakePlayer([Audio(tone(-20, 0.5))], clock)
@@ -32,6 +48,8 @@ def run(player=None, *, free=NEEDED, required=(), which=found, clock=None, **opt
         options.get("limits", Limits()),
         clock,
         which,
+        host_required=options.get("host_required", ()),
+        run=options.get("host", HostSpy()),
     )
 
 
@@ -186,3 +204,73 @@ def test_preflight_free_space_that_cannot_be_checked():
     assert problems(free=free_bytes) == (
         "the free space in /library could not be checked: denied",
     )
+
+
+def lookup(name: str) -> list[str]:
+    return ["distrobox-host-exec", "sh", "-c", 'command -v "$1"', "sh", name]
+
+
+def test_preflight_looks_for_host_programs_through_the_wrapper():
+    host = HostSpy()
+
+    assert run(host_required=("notifier", "inhibitor"), host=host) == PLAYER
+
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "timeout": 5.0,
+        "check": False,
+    }
+    assert host.calls == [
+        (lookup("notifier"), options),
+        (lookup("inhibitor"), options),
+    ]
+
+
+@pytest.mark.parametrize("status", [1, 127])
+def test_preflight_names_every_missing_host_program(status):
+    host = HostSpy(notifier=status, mixer=status)
+
+    said = problems(host_required=("notifier", "inhibitor", "mixer"), host=host)
+
+    assert said == tuple(
+        f"the program {name} was not found on the host (check exit status {status})"
+        for name in ("notifier", "mixer")
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (subprocess.TimeoutExpired("wrapper", 5.0), "no answer within 5 s"),
+        (PermissionError("denied"), "denied"),
+    ],
+    ids=["timeout", "cannot-start"],
+)
+def test_preflight_host_program_that_cannot_be_checked(error, reason):
+    host = HostSpy(notifier=error)
+
+    said = problems(host_required=("notifier", "inhibitor"), host=host)
+
+    assert said == (f"could not check for the program notifier on the host: {reason}",)
+    assert len(host.calls) == 2  # the others are still checked
+
+
+@pytest.mark.parametrize("required", [(), ("distrobox-host-exec",) * 2])
+def test_preflight_missing_wrapper_is_named_once_and_not_used(required):
+    host = HostSpy()
+
+    said = problems(
+        required=required, which={}.get, host_required=("notifier",), host=host
+    )
+
+    assert said == ("the program distrobox-host-exec was not found",)
+    assert host.calls == []
+
+
+def test_preflight_outside_a_container_runs_nothing():
+    host = HostSpy()
+
+    assert run(required=("recorder",), host=host) == PLAYER
+    assert host.calls == []

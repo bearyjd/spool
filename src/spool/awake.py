@@ -42,8 +42,13 @@ def inhibit_command(in_container: bool) -> list[str]:
 
 
 def required_programs(in_container: bool) -> tuple[str, ...]:
-    """The local programs keep-awake needs. Those on the host cannot be checked."""
+    """The local programs keep-awake needs. See ``host_programs`` for the rest."""
     return (HOST_EXEC,) if in_container else (INHIBITOR,)
+
+
+def host_programs(in_container: bool) -> tuple[str, ...]:
+    """The programs keep-awake needs on the host of a container."""
+    return (INHIBITOR,) if in_container else ()
 
 
 @contextlib.contextmanager

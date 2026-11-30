@@ -14,7 +14,13 @@ import time
 import pytest
 
 from spool import awake
-from spool.awake import AwakeError, inhibit_command, keep_awake, required_programs
+from spool.awake import (
+    AwakeError,
+    host_programs,
+    inhibit_command,
+    keep_awake,
+    required_programs,
+)
 
 INHIBIT = [
     "systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--who=spool",
@@ -72,6 +78,11 @@ class Recording:
 def test_inhibit_command():
     assert inhibit_command(False) == INHIBIT
     assert inhibit_command(True) == ["distrobox-host-exec", *INHIBIT]
+
+
+def test_host_programs():
+    assert host_programs(False) == ()
+    assert host_programs(True) == ("systemd-inhibit",)
 
 
 def test_required_programs():

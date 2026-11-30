@@ -7,10 +7,12 @@ audio backlog: nothing here waits for a program or for the terminal.
 
 import contextlib
 import logging
+import os
 import subprocess
 import threading
 from collections.abc import Callable
 from datetime import timedelta
+from functools import partial
 from typing import TextIO
 
 from spool.awake import HOST_EXEC, on_host
@@ -25,12 +27,20 @@ logger = logging.getLogger(__name__)
 
 
 def required_programs(in_container: bool) -> tuple[str, ...]:
-    """The local programs alerts need. Those on the host cannot be checked."""
+    """The local programs alerts need. See ``host_programs`` for the rest."""
     return (HOST_EXEC,) if in_container else (NOTIFIER, SOUND_PLAYER)
 
 
+def host_programs(in_container: bool) -> tuple[str, ...]:
+    """The programs alerts need on the host of a container."""
+    return (NOTIFIER, SOUND_PLAYER) if in_container else ()
+
+
 def spawn_detached(argv: list[str]) -> None:
-    """Start ``argv`` in its own session and do not wait for it."""
+    """Start ``argv`` in its own session and do not wait for it.
+
+    A program that ends in failure is logged.
+    """
     process = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -38,8 +48,14 @@ def spawn_detached(argv: list[str]) -> None:
         stderr=subprocess.DEVNULL,
         start_new_session=True,  # Ctrl-C or hang-up must not cut an alert off
     )
+    program = argv[1] if argv[0] == HOST_EXEC else argv[0]
     # Reaped in the background, so a long take collects no dead children.
-    threading.Thread(target=process.wait, daemon=True).start()
+    threading.Thread(target=_reap, args=(process, program), daemon=True).start()
+
+
+def _reap(process: subprocess.Popen, program: str) -> None:
+    if status := process.wait():
+        logger.warning("the alert program %s failed (exit status %s)", program, status)
 
 
 class Alerter:
@@ -91,16 +107,42 @@ class Alerter:
         """
         if self._printer is not None and self._printer.is_alive():
             return
-        printer = threading.Thread(target=self._write, args=(text,), daemon=True)
+        write = self._writer(text)
+        printer = threading.Thread(target=self._write, args=(write,), daemon=True)
         # No thread to be had: the notice stays in the take's record.
         with contextlib.suppress(RuntimeError):
             printer.start()
             self._printer = printer
             printer.join(OUTPUT_WAIT_S)
 
-    def _write(self, text: str) -> None:
+    def _writer(self, text: str) -> Callable[[], None]:
+        """What the thread runs to write ``text``.
+
+        A real file is written below the stream: a thread still stuck inside the
+        stream at exit holds its lock, and the interpreter then aborts.
+        """
         try:
-            self._out.write(text)
-            self._out.flush()
+            fd = self._out.fileno()
+        except (AttributeError, OSError, ValueError):  # no file behind the stream
+            return partial(self._write_stream, text)
+        # Earlier output comes first. This waits for the terminal only if other
+        # code left output in the stream's buffer.
+        self._write(self._out.flush)
+        encoding = getattr(self._out, "encoding", None) or "utf-8"
+        return partial(_write_all, fd, text.encode(encoding, errors="replace"))
+
+    def _write_stream(self, text: str) -> None:
+        self._out.write(text)
+        self._out.flush()
+
+    def _write(self, write: Callable[[], object]) -> None:
+        try:
+            write()
         except Exception as error:  # noqa: BLE001 - the terminal may be gone
             logger.warning("the alert could not be printed: %s", error)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    left = memoryview(data)
+    while left:
+        left = left[os.write(fd, left) :]
