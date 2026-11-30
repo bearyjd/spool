@@ -368,6 +368,38 @@ def test_override_with_an_unreadable_volume_leaves_the_mixer_alone(rig, error):
     assert [call[0] for call in rig.mixer.calls[calls[0] :]] == ["get_db"]
 
 
+UNWATCHED = (
+    "warning: the input volume cannot be read; this take records with the volume "
+    "neither set nor watched"
+)
+
+
+@pytest.mark.parametrize(
+    "error", [StreamLost("gone"), OSError("no mixer"), None], ids=["lost", "os", "nan"]
+)
+def test_override_says_that_an_unreadable_volume_is_not_watched(rig, error):
+    rig.player.level_db = -40.0
+    rig.answers = ["", "override"]
+
+    def break_mixer(prompt):
+        if "override" in prompt:
+            rig.mixer.error = error
+            rig.mixer.offset_db = float("nan") if error is None else 0.0
+
+    rig.on_ask = break_mixer
+    assert rig.record() == 0
+    said = rig.said()
+    assert said.count(UNWATCHED) == 1
+    assert said.index(UNWATCHED) < said.index("is recording")
+
+
+def test_override_with_a_readable_volume_gives_no_volume_warning(rig):
+    rig.player.level_db = -40.0
+    rig.answers = ["", "override"]
+    assert rig.record() == 0
+    assert "neither set nor watched" not in rig.said()
+
+
 def cancel_in_calibration(rig, action):
     """Quiet audio raises the volume; ``action`` comes after the first change."""
     rig.player.level_db = -90.0

@@ -352,7 +352,13 @@ def _override(
     if answer.strip() != OVERRIDE:
         raise Refused("calibration failed; nothing was recorded")
     # Not the result's volume: that may never have been read, or be out of date.
-    return _Level(identity, _volume(session.mixer, identity), result, overridden=True)
+    gain_db = _volume(session.mixer, identity)
+    if gain_db is None:
+        session.terminal.line(
+            "warning: the input volume cannot be read; this take records with the "
+            "volume neither set nor watched"
+        )
+    return _Level(identity, gain_db, result, overridden=True)
 
 
 def _create_take(
