@@ -296,6 +296,7 @@ def test_status_reports_leftover_partial_imports_and_keeps_them(tmp_path):
 
     assert f"unfinished import in {left}" in text
     assert "left as it is" in text
+    assert text.count("safe to delete once no import is running") == 3
     assert "\x1b" not in text
     assert ".other" not in text
     assert step_of(text, "002") == "captured"

@@ -107,12 +107,24 @@ def _audio_frames(path: Path, audio: wave.Wave_read) -> int:
     return declared
 
 
+def _told_apart(first: float, second: float) -> tuple[str, str]:
+    """Two different lengths in seconds, with enough decimals to differ."""
+    for decimals in range(1, 13):
+        shown = f"{first:.{decimals}f}", f"{second:.{decimals}f}"
+        if shown[0] != shown[1]:
+            break
+    return shown
+
+
 def _checked_frames(path: Path) -> int:
     stale = find_stale_header(path)
     if stale is not None:
+        declared, held = _told_apart(stale.claimed_seconds, stale.held_seconds)
         raise ImportRefused(
-            f"{path}: stale header: it declares {stale.claimed_seconds:.1f} s of "
-            f"audio but the file goes on to hold {stale.held_seconds:.1f} s"
+            f"{path}: its header declares {declared} s of audio but {held} s follow "
+            "where the audio starts. The cause may be a capture that was never "
+            "finished, or extra bytes after the audio such as a tag or padding. "
+            "The file was not changed."
         )
     try:
         with path.open("rb") as file, wave.open(file, "rb") as audio:
@@ -136,16 +148,51 @@ def _examine(path: Path) -> _Original:
         raise ImportRefused(f"{path}: cannot be read: {error}") from error
 
 
-def _earlier_import(tape: Path, digests: tuple[str, ...]) -> TakeRecord | None:
-    """The take that already holds these files, in this order."""
+def _earlier_import(
+    tape: Path, digests: tuple[str, ...]
+) -> tuple[Path, TakeRecord] | None:
+    """The folder and record of the take that records these files, in this order."""
     for _, take_dir in take_dirs(tape):
         try:
             record = load_take(take_dir)
         except (OSError, ValueError):
             continue  # it cannot be matched; status reports it
         if record.source == "imported" and record.source_sha256 == digests:
-            return record
+            return take_dir, record
     return None
+
+
+def _segment_fault(path: Path, digest: str) -> str | None:
+    """Why a segment file no longer holds what was imported, or None if it does."""
+    try:
+        # Not followed: a link may lead to an original, and a pipe would hang.
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return "is not a regular file"
+        return None if _sha256(path) == digest else "is changed since the import"
+    except FileNotFoundError:
+        return "is missing"
+    except OSError as error:
+        return f"cannot be read ({error})"
+
+
+def _check_earlier(take_dir: Path, record: TakeRecord) -> None:
+    """Refuse to vouch for a take that no longer holds the files it records."""
+    digests = record.source_sha256
+    if len(record.segments) != len(digests):
+        count = len(record.segments)
+        faults = [f"its record lists {count} segment(s) for {len(digests)} files"]
+    else:
+        paths = (take_dir / segment.file for segment in record.segments)
+        found = (
+            (path, _segment_fault(path, digest))
+            for path, digest in zip(paths, digests, strict=True)
+        )
+        faults = [f"{path} {fault}" for path, fault in found if fault is not None]
+    if faults:
+        raise ImportRefused(
+            f"{take_dir} records these files as imported, but {'; '.join(faults)}. "
+            "Nothing was changed; keep the originals."
+        )
 
 
 def _check_space(takes: Path, originals: tuple[_Original, ...]) -> None:
@@ -215,7 +262,8 @@ def _add_take(
         _rename_new(partial, takes / take_folder_name(record.number))
     except (ImportRefused, OSError) as error:
         raise ImportRefused(
-            f"{error}; no take was made, and the unfinished copy is left in {partial}"
+            f"{error}; no take was made, and the unfinished copy is left in "
+            f"{partial}, which is safe to delete once no import is running"
         ) from error
     fsync_dir(takes, fsync)
     return record
@@ -230,7 +278,8 @@ def import_take(
     entry per join (seconds, or None if unknown) or none at all. Returns the take
     and True, or the take that already holds these files and False.
 
-    Raises ImportRefused, or ``lock.Busy`` while the library is being recorded or
+    Raises ImportRefused (also if the take that records these files no longer
+    holds them), or ``lock.Busy`` while the library is being recorded or
     imported into. An OSError from the last sync leaves the take in place;
     importing again makes it durable.
     """
@@ -244,9 +293,10 @@ def import_take(
         digests = tuple(original.sha256 for original in originals)
         earlier = _earlier_import(folder, digests)
         if earlier is not None:
+            _check_earlier(*earlier)
             # The run that made it may have failed to sync its name.
             fsync_dir(safe_path(folder / TAKES_FOLDER), fsync)
-            return earlier, False
+            return earlier[1], False
         takes = ensure_takes_folder(folder)
         _check_space(takes, originals)
         return _add_take(folder, takes, originals, joins, fsync), True

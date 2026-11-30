@@ -20,6 +20,7 @@ from spool.record_cmd import detect_container, terminal_io
 from spool.record_cmd import record as record_tape
 from spool.settings import CONFIG_FILE, Settings, load_settings
 from spool.status import render_status
+from spool.take import TakeRecord
 
 STATE_VERSION = 1
 ERROR_EXIT = 1
@@ -104,6 +105,19 @@ def _status(settings: Settings) -> int:
     return 0
 
 
+def _warn_of_other_gaps(
+    take: str, record: TakeRecord, given: list[float | None] | None
+) -> None:
+    """Warn if an earlier import recorded gaps other than those now asked for."""
+    recorded = tuple(segment.gap_before_s for segment in record.segments[1:])
+    # As on import: no --gap at all means that every gap is unknown.
+    asked = tuple(given) if given else (None,) * len(recorded)
+    if asked == recorded:
+        return
+    shown = ", ".join("unknown" if gap is None else str(gap) for gap in recorded)
+    _warn(f"the gaps differ from those of {take}, which are kept; recorded: {shown}")
+
+
 def _import(settings: Settings, options: argparse.Namespace) -> int:
     number = options.number
     tape_dir(settings.library, number)  # refuses all but a tape number
@@ -116,6 +130,7 @@ def _import(settings: Settings, options: argparse.Namespace) -> int:
         print(f"imported {take}; the originals are unchanged")
     else:
         print(f"these files are already imported as {take}; nothing changed")
+        _warn_of_other_gaps(take, record, options.gaps)
     return 0
 
 

@@ -100,7 +100,10 @@ def _take(root: Path, number: int, take_dir: Path) -> _Take:
 def _unfinished_import(folder: Path) -> str:
     # Never deleted: it may belong to an import that is still copying.
     where = _shown(str(folder))
-    return f"  unfinished import in {where} (still running, or cut off); left as it is"
+    return (
+        f"  unfinished import in {where} (still running, or cut off); left as it is; "
+        "safe to delete once no import is running"
+    )
 
 
 def _step(takes: tuple[_Take, ...]) -> str:

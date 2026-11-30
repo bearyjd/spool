@@ -1,8 +1,12 @@
 import io
 import math
 import os
+import re
+import stat
 import struct
 import wave
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +17,7 @@ from spool.cli import main
 from spool.importer import ImportRefused, import_take
 from spool.limits import Limits
 from spool.lock import Busy, RecordingLock
-from spool.take import load_take
+from spool.take import load_take, save_take
 
 FRAMES = 4800  # a tenth of a second
 
@@ -120,6 +124,22 @@ def once(action):
     return fsync
 
 
+def listing(root):
+    """Every entry with its type and bytes, never opening a pipe or following links."""
+
+    def content(path):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return mode, os.readlink(path)
+        return mode, path.read_bytes() if stat.S_ISREG(mode) else None
+
+    return {path: content(path) for path in sorted(root.rglob("*"))}
+
+
+def gap_options(gaps):
+    return [word for gap in gaps for word in ("--gap", gap)]
+
+
 def test_two_files_become_two_segments_with_gap(tape, sources):
     files = two_files(sources)
 
@@ -218,6 +238,28 @@ def test_stale_header_is_refused(tape, sources):
     assert stale.read_bytes().endswith(pcm(FRAMES))
 
 
+# What find_stale_header reports today; a change to it may accept these tails.
+@pytest.mark.parametrize(
+    "tail", [b"TAG" + bytes(125), bytes(100)], ids=["tag", "padding"]
+)
+def test_trailing_bytes_are_refused_with_an_accurate_message(tape, sources, tail):
+    source = sources / "tailed.wav"
+    source.write_bytes(wav_bytes() + tail)
+
+    with pytest.raises(ImportRefused) as refused:
+        import_take(tape, [source], ())
+
+    message = str(refused.value)
+    declared, held = re.findall(r"([0-9]+\.[0-9]+) s\b", message)
+    assert float(declared) == 0.1
+    assert float(held) > float(declared)
+    for words in ("tailed.wav", "header", "never finished", "tag or padding"):
+        assert words in message
+    assert "file was not changed" in message
+    assert source.read_bytes() == wav_bytes() + tail
+    assert entries(tape) == []
+
+
 @pytest.mark.parametrize("kind", ["missing", "folder", "fifo"])
 def test_what_is_not_a_file_is_refused(tape, sources, kind):
     path = sources / f"{kind}.wav"
@@ -286,6 +328,103 @@ def test_other_files_or_order_become_a_new_take(tape, sources):
     assert (alone.number, added_alone) == (3, True)
 
 
+def altered(path):
+    content = path.read_bytes()
+    path.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+
+
+def shortened(path):
+    path.write_bytes(path.read_bytes()[:-4])
+
+
+def replaced_by_a_folder(path):
+    path.unlink()
+    path.mkdir()
+
+
+def replaced_by_a_fifo(path):
+    path.unlink()
+    os.mkfifo(path)
+
+
+def linked_to_the_original(path):
+    # The same bytes, but deleting the original would lose them.
+    original = path.parents[4] / "originals" / "b.wav"
+    path.unlink()
+    path.symlink_to(original)
+
+
+@pytest.mark.parametrize(
+    "harm, reason",
+    [
+        (Path.unlink, "missing"),
+        (altered, "changed"),
+        (shortened, "changed"),
+        (replaced_by_a_folder, "not a regular file"),
+        (replaced_by_a_fifo, "not a regular file"),
+        (linked_to_the_original, "not a regular file"),
+    ],
+)
+def test_a_damaged_take_is_not_called_already_imported(tape, sources, harm, reason):
+    files = two_files(sources)
+    import_take(tape, files, ())
+    harm(tape / "takes" / "01" / "seg-002.wav")
+    before = listing(tape.parent.parent)
+    synced = []
+
+    with pytest.raises(ImportRefused) as refused:
+        import_take(tape, files, (), fsync=synced.append)
+
+    message = str(refused.value)
+    assert f"seg-002.wav is {reason}" in message
+    assert "seg-001.wav" not in message
+    assert "keep the originals" in message
+    assert synced == []
+    assert listing(tape.parent.parent) == before
+
+
+def test_every_damaged_segment_is_named(tape, sources):
+    files = two_files(sources)
+    import_take(tape, files, ())
+    (tape / "takes/01/seg-001.wav").unlink()
+    altered(tape / "takes/01/seg-002.wav")
+
+    with pytest.raises(ImportRefused, match="seg-001.wav.*seg-002.wav"):
+        import_take(tape, files, ())
+
+
+def test_an_unreadable_segment_is_named(tape, sources, monkeypatch):
+    files = two_files(sources)
+    import_take(tape, files, ())
+    real = importer._sha256
+
+    def sha256(path):
+        if path.name == "seg-002.wav":
+            raise OSError(5, "input/output error")
+        return real(path)
+
+    monkeypatch.setattr(importer, "_sha256", sha256)
+
+    with pytest.raises(ImportRefused, match="seg-002.wav cannot be read"):
+        import_take(tape, files, ())
+
+
+@pytest.mark.parametrize("kept", [0, 1])
+def test_a_record_that_lost_segments_is_not_called_already_imported(
+    tape, sources, kept
+):
+    files = two_files(sources)
+    record, _ = import_take(tape, files, ())
+    folder = tape / "takes" / "01"
+    save_take(folder, replace(record, segments=record.segments[:kept]))
+    before = snapshot(tape)
+
+    with pytest.raises(ImportRefused, match=f"lists {kept} segment.*2 files"):
+        import_take(tape, files, ())
+
+    assert snapshot(tape) == before
+
+
 @pytest.mark.parametrize("damage", [b"not json", None])
 def test_a_take_without_a_readable_record_does_not_stop_an_import(
     tape, sources, damage
@@ -325,8 +464,11 @@ def test_interrupted_copy_leaves_no_take_and_retry_works(tape, sources, call, er
 def test_a_failed_copy_names_the_folder_left_behind(tape, sources):
     fsync = failing_fsync(1, OSError(5, "input/output error"))
 
-    with pytest.raises(ImportRefused, match=r"\.partial-"):
+    with pytest.raises(ImportRefused, match=r"\.partial-") as refused:
         import_take(tape, [make_wav(sources)], (), fsync=fsync)
+
+    assert "safe to delete once no import is running" in str(refused.value)
+    assert len(entries(tape)) == 1  # and it was not deleted here
 
 
 def test_failure_after_the_rename_keeps_the_take(tape, sources):
@@ -477,6 +619,69 @@ def test_command_imports_with_gaps(library, sources, capsys):
     assert code == 0
     assert [s.gap_before_s for s in record.segments] == [0.0, 0.6, None]
     assert "imported take 01 of tape 001" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "first, again, recorded",
+    [
+        (["0.6", "0"], ["unknown", "0"], "0.6, 0.0"),
+        (["0.6", "0"], ["0.6", "1"], "0.6, 0.0"),
+        (["0.6", "0"], [], "0.6, 0.0"),
+        ([], ["0.6", "unknown"], "unknown, unknown"),
+    ],
+)
+def test_command_warns_when_the_gaps_differ(
+    library, sources, capsys, first, again, recorded
+):
+    make_tape(library, "001")
+    files = [str(make_wav(sources, f"{n}.wav", seed=n)) for n in range(3)]
+    command = ["import", "001", *files]
+    assert main(command + gap_options(first)) == 0
+    capsys.readouterr()
+    before = snapshot(library)
+
+    assert main(command + gap_options(again)) == 0
+
+    output = capsys.readouterr()
+    assert "already imported as take 01" in output.out
+    assert output.err.startswith("warning: ")
+    assert "gaps differ" in output.err
+    assert f"recorded: {recorded}" in output.err
+    assert snapshot(library) == before
+
+
+@pytest.mark.parametrize(
+    "first, again",
+    [(["0.6"], ["0.60"]), (["0"], ["0.0"]), ([], []), ([], ["unknown"])],
+)
+def test_command_does_not_warn_about_the_same_gaps(
+    library, sources, capsys, first, again
+):
+    make_tape(library, "001")
+    command = ["import", "001", *(str(path) for path in two_files(sources))]
+    assert main(command + gap_options(first)) == 0
+    capsys.readouterr()
+
+    assert main(command + gap_options(again)) == 0
+
+    assert capsys.readouterr().err == ""
+
+
+def test_command_fails_when_the_earlier_take_is_damaged(library, sources, capsys):
+    make_tape(library, "001")
+    command = ["import", "001", str(make_wav(sources))]
+    assert main(command) == 0
+    (library / "001/takes/01/seg-001.wav").unlink()
+    capsys.readouterr()
+    before = snapshot(library)
+
+    assert main(command) == 1
+
+    output = capsys.readouterr()
+    assert "already imported" not in output.out
+    assert output.err.startswith("error: ")
+    assert "seg-001.wav is missing" in output.err
+    assert snapshot(library) == before
 
 
 def test_command_says_when_already_imported(library, sources, capsys):
