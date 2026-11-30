@@ -221,6 +221,30 @@ def test_a_reopened_stream_without_frames_is_tried_again(tmp_path):
     assert all(stream.closed for stream in player.streams)
 
 
+@pytest.mark.parametrize(
+    ("stop", "status"), [("owner", "complete"), ("terminated", "interrupted")]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [Moved(OTHER, tone(-6, 0.25, hz=1000)), Stall(2.0)],
+    ids=["moved", "stall"],
+)
+def test_a_stop_during_the_pass_wins_over_moved_and_stall(
+    tmp_path, fault, stop, status
+):
+    # The fake asks for the stop once its script is used up: during the read that
+    # brings the foreign audio, or that reaches the stall deadline.
+    clock = FakeClock()
+    player = FakePlayer([Audio(FIRST), fault], clock, stop=stop)
+    record, notices, take_dir = harness(
+        tmp_path, [], clock=clock, player=player, limits=SHORT
+    )
+    assert (record.status, record.stop_reason) == (status, stop)
+    assert kinds(notices) == ([] if stop == "owner" else ["interrupted"])
+    assert record.flags == ()  # not possibly truncated by a fault
+    assert segment_audio(take_dir, 1) == FIRST
+
+
 @pytest.mark.parametrize("stop", ["owner", "terminated"])
 def test_owner_stop_during_wait_keeps_fault_reason(tmp_path, stop):
     clock = FakeClock()

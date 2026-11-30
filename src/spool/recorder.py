@@ -197,7 +197,7 @@ class _Capture:
         except (SourceError, OSError) as error:
             return self._fault(error)
         if foreign:
-            return moved("the audio stream moved away from the player")
+            return self._stop() or moved("the audio stream moved away from the player")
         self._take_in(chunk, read_at, read_at - asked_at)
         end = self._deadline() or self._check_space() or self._check_open()
         # A full disk that a save has met, in any of the above, comes first.
@@ -394,7 +394,7 @@ class _Capture:
     def _stall(self, chunk: bytes) -> End | None:
         if chunk or self._deps.now() - self._alive_at < self._limits.stall_s:
             return None
-        return stalled(self._limits.stall_s)
+        return self._stop() or stalled(self._limits.stall_s)
 
     def _end_checks(self, stopped: bool = False) -> tuple[Notice, ...]:
         """The checks due at a segment's end, made once for each segment."""
