@@ -108,14 +108,19 @@ def _recovered(
 def _remove_reserve(root: Path, take_dir: Path) -> None:
     """Remove the disk reserve of a take that no one is recording.
 
-    Only a plain file of that name is Spool's. Raises OSError if it stays.
+    Only a plain file of that name is Spool's, and only in a folder that sits
+    directly in the takes folder: a link under a take's number could lead
+    anywhere. Raises OSError if it stays.
     """
-    reserve = take_dir / RESERVE_FILE
+    folder = take_dir.resolve()
+    if folder.parent != take_dir.parent.resolve():
+        return
+    reserve = folder / RESERVE_FILE  # not through a link that may yet change
     try:
         mode = reserve.lstat().st_mode
     except FileNotFoundError:
         return
-    if stat.S_ISREG(mode) and not is_live(root, take_dir):
+    if stat.S_ISREG(mode) and not is_live(root, folder):
         reserve.unlink(missing_ok=True)
 
 

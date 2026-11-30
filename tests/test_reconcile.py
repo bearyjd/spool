@@ -570,6 +570,62 @@ def test_reserve_of_the_live_take_is_kept(tmp_path, reports):
     assert kept.exists() and not removed.exists()
 
 
+@pytest.mark.parametrize(
+    "target", ["outside the library", "the tape folder", "deeper in takes"]
+)
+def test_a_reserve_is_not_removed_through_a_take_link_leading_elsewhere(
+    tmp_path, reports, target
+):
+    library = tmp_path / "library"
+    tape = make_tape(library)
+    elsewhere = {
+        "outside the library": tmp_path / "unrelated",
+        "the tape folder": tape,
+        "deeper in takes": tape / "takes" / "kept" / "inner",
+    }[target]
+    elsewhere.mkdir(parents=True, exist_ok=True)
+    theirs = reserve_of(elsewhere)
+    (tape / "takes" / "01").symlink_to(elsewhere)
+
+    run(library, reports)
+
+    assert theirs.read_bytes() == bytes(4096)
+    assert reports == []
+
+
+def tape_kept_elsewhere(library, store):
+    folder = dead_take(make_tape(store))
+    library.mkdir()
+    (library / "002").symlink_to(store / "002")
+    return folder
+
+
+def takes_folder_kept_elsewhere(library, store):
+    tape = make_tape(library)
+    (tape / "takes").rmdir()
+    store.mkdir()
+    (tape / "takes").symlink_to(store)
+    return dead_take(tape)
+
+
+@pytest.mark.parametrize("layout", [tape_kept_elsewhere, takes_folder_kept_elsewhere])
+def test_reserve_of_a_take_kept_elsewhere_is_removed(tmp_path, reports, layout):
+    library = tmp_path / "library"
+    reserve = reserve_of(layout(library, tmp_path / "store"))
+    assert len(run(library, reports)) == 1
+    assert not reserve.exists() and reports == []
+
+
+@pytest.mark.parametrize("make_alias", ALIASES)
+def test_reserve_of_a_dead_take_with_an_alias_is_removed(
+    tmp_path, reports, make_alias
+):
+    reserve = reserve_of(dead_take(make_tape(tmp_path)))
+    make_alias(tmp_path)
+    run(tmp_path, reports)
+    assert not reserve.exists() and reports == []
+
+
 def test_a_take_this_process_holds_is_neither_recovered_nor_unreserved(
     tmp_path, reports
 ):
