@@ -244,6 +244,7 @@ class _Capture:
         since, length, _ = self._time_limit()
         reconnect_by = self._deps.now() + self._limits.reconnect_s
         overruns: list[int] = []  # of each reopened stream, as armed
+        refusals: list[str | None] = [None]  # why a found player was not recorded
         found = wait_for_player(
             identity,
             self._record.gain_db,
@@ -251,24 +252,30 @@ class _Capture:
             self._limits,
             min(reconnect_by, since + length),
             overruns.append,
+            refusals.append,
         )
         if found is None:
-            return self._gave_up(fault.reason)
+            return self._gave_up(fault.reason, refusals[-1])
         self._resume(*found, overruns[-1])
         return None
 
-    def _gave_up(self, reason: str) -> End:
-        """How a wait without result ends the take: for the fault's ``reason``."""
+    def _gave_up(self, reason: str, refusal: str | None) -> End:
+        """How a wait without result ends the take: for the fault's ``reason``.
+
+        ``refusal`` says why the player, if still there, could not be recorded.
+        """
         if self._stop():
             return End(reason)
         since, length, expired = self._time_limit()
         if self._deps.now() >= since + length:
             return replace(expired, reason=reason)
-        message = (
-            f"the player did not come back within {self._limits.reconnect_s:g} s; "
-            "the recording has ended"
-        )
-        return End(reason, "interrupted", message)
+        within = f"within {self._limits.reconnect_s:g} s"
+        if refusal is None:
+            cause = f"the player did not come back {within}"
+        else:
+            cause = f"the player was found but could not be recorded again {within}"
+            cause = f"{cause}: {refusal}"
+        return End(reason, "interrupted", f"{cause}; the recording has ended")
 
     def _resume(self, stream: Stream, chunk: bytes, overruns: int) -> None:
         read_at = self._deps.now()

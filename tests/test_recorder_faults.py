@@ -698,3 +698,110 @@ def test_a_stop_while_a_reopened_stream_is_silent_ends_the_wait(tmp_path):
     )
     assert record.stop_reason == "disconnect" and clock() == pytest.approx(1.5)
     assert all(stream.closed for stream in player.streams)
+
+
+def gave_up_after_a_loss(tmp_path, during_wait, script=(), **options):
+    """A take lost after its first audio; ``during_wait(player, clock)`` runs on.
+
+    It runs when the loss is alerted and after each sleep of the wait.
+    """
+    clock = FakeClock()
+    player = FakePlayer([Audio(FIRST), Lost(), *script], clock)
+
+    def sleep(seconds):
+        clock.advance(seconds)
+        during_wait(player, clock)
+
+    def notify(notice):
+        if notice.kind == "disconnected":
+            during_wait(player, clock)
+
+    record, _, _ = run(
+        tmp_path,
+        [],
+        clock=clock,
+        player=player,
+        sleep=sleep,
+        notify=notify,
+        stop_requested=lambda: None,
+        **options,
+    )
+    return record, record.notices[-1].message
+
+
+def warned(caplog):
+    return [
+        entry.getMessage()
+        for entry in caplog.records
+        if entry.name == "spool.faults" and entry.levelname == "WARNING"
+    ]
+
+
+FOUND = "the player was found but could not be recorded again within 5 s: "
+GONE = "the player did not come back within 5 s; the recording has ended"
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (PlayerBusy("held"), "the player is in use by another program: held"),
+        (OSError("no tool"), "no tool"),
+        (SourceError(), "SourceError"),
+    ],
+    ids=["busy", "os", "unsaid"],
+)
+def test_a_player_that_cannot_be_reopened_is_not_said_to_be_away(
+    tmp_path, caplog, error, reason
+):
+    def hold(player, clock):
+        player.open_error = error
+
+    record, message = gave_up_after_a_loss(tmp_path, hold)
+    assert (record.status, record.stop_reason) == ("interrupted", "disconnect")
+    assert message == f"{FOUND}{reason}; the recording has ended"
+    [warning] = warned(caplog)  # once, however often it was tried
+    assert reason in warning
+
+
+def test_a_gain_that_reads_back_wrong_is_named_as_why_the_take_ended(tmp_path, caplog):
+    mixer = FakeMixer()
+
+    def spoil(player, clock):
+        mixer.offset_db = 6.0
+
+    record, message = gave_up_after_a_loss(
+        tmp_path, spoil, [Audio(SECOND)], mixer=mixer
+    )
+    assert record.stop_reason == "disconnect"
+    assert message.startswith(f"{FOUND}the input gain reads back as 0.0 dB")
+    assert len(warned(caplog)) == 1
+
+
+def test_a_reopened_stream_that_stays_silent_is_not_said_to_be_away(tmp_path, caplog):
+    record, message = gave_up_after_a_loss(
+        tmp_path, lambda player, clock: None, [Stall(100.0)]
+    )
+    assert record.stop_reason == "disconnect"
+    assert message.startswith(f"{FOUND}no audio that could be kept arrived")
+    assert len(warned(caplog)) == 1
+
+
+def test_each_new_reason_for_not_recording_again_is_warned(tmp_path, caplog):
+    def hold(player, clock):
+        player.open_error = PlayerBusy("first" if clock() < 2.0 else "second")
+
+    _, message = gave_up_after_a_loss(tmp_path, hold)
+    assert "second" in message and "first" not in message
+    assert [text.rsplit(": ", 1)[1] for text in warned(caplog)] == ["first", "second"]
+
+
+@pytest.mark.parametrize("held_s", [0.0, 2.0], ids=["never-found", "found-then-gone"])
+def test_a_player_that_is_away_is_still_said_not_to_have_come_back(tmp_path, held_s):
+    def hold_then_unplug(player, clock):
+        player.open_error = PlayerBusy("held")
+        if clock() >= 0.5 + held_s:
+            player.absent_until = 1000.0
+
+    record, message = gave_up_after_a_loss(tmp_path, hold_then_unplug)
+    assert record.stop_reason == "disconnect"
+    assert message == GONE

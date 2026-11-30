@@ -16,7 +16,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from spool.audio.base import Identity, SourceError, Stream, StreamLost
+from spool.audio.base import (
+    Identity,
+    PlayerBusy,
+    SourceError,
+    Stream,
+    StreamLost,
+)
 from spool.limits import RATE, Limits
 from spool.notice import Notice
 
@@ -227,17 +233,16 @@ def _first_bytes(
     return b""
 
 
-def _try_resume(
+def _reopen(
+    current: Identity,
     identity: Identity,
     gain_db: float | None,
     deps: "Deps",
     limits: Limits,
     deadline: float,
     armed: Callable[[int], object],
-) -> tuple[Stream, bytes] | None:
-    current = deps.player.find()
-    if current is None or not current.same_player(identity):
-        return None
+) -> tuple[Stream, bytes] | str:
+    """The armed stream and its first audio, or why there is none."""
     stream = deps.player.open(current)
     chunk = b""
     try:
@@ -245,12 +250,39 @@ def _try_resume(
         if refused is None:
             armed(stream.overruns())
             chunk = _first_bytes(stream, deps, limits, deadline)
-        else:
-            logger.info("the player is not back yet: %s", refused.message)
     finally:
         if not chunk:
             close_stream(stream)
-    return (stream, chunk) if chunk else None
+    if chunk:
+        return stream, chunk
+    if refused is None:
+        return "no audio that could be kept arrived from it"
+    return refused.message
+
+
+def _try_resume(
+    identity: Identity,
+    gain_db: float | None,
+    deps: "Deps",
+    limits: Limits,
+    deadline: float,
+    armed: Callable[[int], object],
+) -> tuple[Stream, bytes] | str | None:
+    """One try at recording the player again.
+
+    The stream and its first audio; else why the player, though found, cannot be
+    recorded; None if it is absent. Raises SourceError or OSError if it cannot be
+    looked for.
+    """
+    current = deps.player.find()
+    if current is None or not current.same_player(identity):
+        return None
+    try:
+        return _reopen(current, identity, gain_db, deps, limits, deadline, armed)
+    except PlayerBusy as error:
+        return busy(error).message
+    except (SourceError, OSError) as error:
+        return str(error) or type(error).__name__
 
 
 def wait_for_player(
@@ -260,6 +292,7 @@ def wait_for_player(
     limits: Limits,
     deadline: float,
     armed: Callable[[int], object] = lambda overruns: None,
+    refused: Callable[[str | None], object] = lambda reason: None,
 ) -> tuple[Stream, bytes] | None:
     """Look for the same player each second until it records again.
 
@@ -269,16 +302,23 @@ def wait_for_player(
     player or the mixer means that it is not back yet.
 
     ``armed`` is given a stream's overrun count as soon as it has been drained;
-    the last count given is that of the stream returned.
+    the last count given is that of the stream returned. ``refused`` is given,
+    after each try that did not succeed, why the player that was found cannot be
+    recorded, or None if it is absent. Each new reason is logged.
     """
+    last: str | None = None
     while not _wait_over(deps, deadline):
         try:
             found = _try_resume(identity, gain_db, deps, limits, deadline, armed)
-        except (SourceError, OSError) as error:
+        except (SourceError, OSError) as error:  # nothing is learnt of the player
             logger.info("the player is not back yet: %s", error)
-            found = None
-        if found is not None:
-            return found
+        else:
+            if isinstance(found, tuple):
+                return found
+            if found is not None and found != last:
+                logger.warning("the player cannot be recorded again yet: %s", found)
+            last = found
+            refused(last)
         if not _wait_over(deps, deadline):
             # The deadline may pass between the check and here.
             deps.sleep(max(0.0, min(POLL_S, deadline - deps.now())))
