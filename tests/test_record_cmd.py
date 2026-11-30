@@ -176,7 +176,7 @@ def test_another_player_at_calibration_is_refused(rig):
 def test_refuses_while_another_recording_holds_lock(rig):
     with RecordingLock.acquire(rig.library):
         assert rig.record() == 1
-    assert "another recording" in rig.said()
+    assert "a recording or an import is using the library" in rig.said()
     assert rig.events == [] and rig.mixer.calls == [] and rig.takes() == []
 
 

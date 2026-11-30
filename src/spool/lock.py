@@ -22,7 +22,7 @@ DESCRIPTION_BYTES = 1024  # far more than any description takes
 
 
 class Busy(Exception):
-    """Another process holds the recording lock."""
+    """Another process, recording or importing, holds the lock."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ def _lock_with_retries(descriptor: int, root: Path) -> None:
             return
         time.sleep(LOCK_POLL_S)
     if not _try_lock(descriptor, fcntl.LOCK_EX):
-        raise Busy(f"another recording is using the library {root}")
+        raise Busy(f"a recording or an import is using the library {root}")
 
 
 class RecordingLock:
