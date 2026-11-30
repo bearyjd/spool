@@ -1,4 +1,7 @@
-"""Recover the takes of a recorder that died, without touching any other."""
+"""Recover the takes of a recorder that died, without touching any other.
+
+The disk reserve such a recorder left behind is removed too.
+"""
 
 import logging
 import stat
@@ -6,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+from spool.faults import RESERVE_FILE
 from spool.library import (
     LibraryError,
     is_managed_tape,
@@ -101,6 +105,20 @@ def _recovered(
     return finish(noted, "killed"), problems
 
 
+def _remove_reserve(root: Path, take_dir: Path) -> None:
+    """Remove the disk reserve of a take that no one is recording.
+
+    Only a plain file of that name is Spool's. Raises OSError if it stays.
+    """
+    reserve = take_dir / RESERVE_FILE
+    try:
+        mode = reserve.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(mode) and not is_live(root, take_dir):
+        reserve.unlink(missing_ok=True)
+
+
 def _recover_take(
     root: Path, take_dir: Path, save: Save
 ) -> tuple[TakeRecord, tuple[str, ...]] | None:
@@ -131,6 +149,11 @@ def _recover_tape(
     recovered: tuple[tuple[str, TakeRecord], ...] = ()
     for number, take_dir in takes:
         label = f"tape {name} take {number:02d}"
+        try:
+            # First: on a full disk, its room is what recovery can save into.
+            _remove_reserve(root, take_dir)
+        except OSError as error:
+            report(f"{label}: {RESERVE_FILE} was not removed: {error}")
         try:
             outcome = _recover_take(root, take_dir, save)
         except (OSError, ValueError) as error:

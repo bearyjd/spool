@@ -143,7 +143,10 @@ def test_alert_needs_three_consistent_matches():
     assert alerts(TAPE, cut(TAPE, 0, 80)) == []
     (notice,) = alerts(TAPE, cut(TAPE, 0, 120))
     assert (notice.kind, notice.at_s) == ("repeat", pytest.approx(3.2))
-    assert "stop" in notice.message
+    assert notice.message == (
+        "the tape has come round to where recording started; "
+        "let the side now playing finish before stopping"
+    )
 
 
 def test_a_miss_resets_the_streak():

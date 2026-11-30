@@ -134,5 +134,8 @@ class RepeatDetector:
             return None
         self._alerted = True
         at_s = len(self._levels) * self._step_frames / RATE
-        message = "the tape seems to be repeating; consider stopping the recording"
+        message = (
+            "the tape has come round to where recording started; "
+            "let the side now playing finish before stopping"
+        )
         return Notice("repeat", at_s, message)

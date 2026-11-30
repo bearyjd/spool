@@ -6,7 +6,10 @@ from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE, Limits, cap_seconds
 
 
 def test_cap_seconds():
-    assert cap_seconds(60) == 75 * 60 and cap_seconds(None) == 135 * 60
+    # 1.5 x the tape length plus 15 minutes; an unknown length counts as 120.
+    assert cap_seconds(60) == 105 * 60 and cap_seconds(None) == 195 * 60
+    assert cap_seconds(90) == 150 * 60 and cap_seconds(1) == 16.5 * 60
+    assert cap_seconds(None) == cap_seconds(120)
     assert Limits().startup_s == 900 and Limits().silence_s == 600
 
 

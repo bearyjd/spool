@@ -1,14 +1,20 @@
 """The ``spool`` command."""
 
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
 
+from spool.audio import make_backend
+from spool.audio.base import SourceError
 from spool.card import Card, encode_card, save_new
 from spool.fsutil import fsync_dir, write_json
 from spool.library import STATE_FILE, LibraryError, is_spool_tape, tape_dir
+from spool.limits import Limits
 from spool.reconcile import reconcile
+from spool.record_cmd import detect_container, terminal_io
+from spool.record_cmd import record as record_tape
 from spool.settings import CONFIG_FILE, Settings, load_settings
 from spool.status import render_status
 
@@ -99,11 +105,21 @@ def _status(settings: Settings) -> int:
     return 0
 
 
+def _record(settings: Settings, number: str) -> int:
+    backend = make_backend(settings)
+    # Should a thread log after the recording has ended, stderr must not get it.
+    logging.getLogger().addHandler(logging.NullHandler())
+    surroundings = terminal_io(sys.stdin.fileno(), sys.stdout, detect_container())
+    return record_tape(number, settings, backend, surroundings, Limits())
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="spool", description="Digitise cassettes.")
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("new", help="create a tape folder and its card")
     new.add_argument("number", help="three digits, such as 002")
+    capture = commands.add_parser("record", help="record a new take of a tape")
+    capture.add_argument("number", help="the number of an existing tape")
     commands.add_parser("status", help="show every tape, recovering unfinished takes")
     return parser
 
@@ -114,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         settings = load_settings(os.environ, Path(CONFIG_FILE).expanduser())
         if options.command == "status":
             return _status(settings)
+        if options.command == "record":
+            return _record(settings, options.number)
         return _new(settings, options.number)
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
@@ -121,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     except EOFError:
         print("\nerror: input ended before the question was answered", file=sys.stderr)
         return ERROR_EXIT
-    except (LibraryError, OSError, ValueError) as error:
+    except (LibraryError, SourceError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return ERROR_EXIT
 

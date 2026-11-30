@@ -92,9 +92,11 @@ Temporary files and logs also stay in the library.
   start. Phase 1 relies on this check, not on `spool setup`.
 
 ### Calibration
-The owner plays a loud passage from the first side. Spool sets the input volume
-so peaks land between -9 and -6 dBFS with no full-scale samples (headroom for a
-louder second side), then asks for a rewind. Gain stays fixed for the take.
+The owner plays a loud passage from whichever side is loaded. Spool sets the
+input volume so peaks land between -9 and -6 dBFS with no full-scale samples
+(headroom for a louder passage elsewhere on the tape). No rewind follows: a take
+may start at any point of the tape, and the player loops through both sides. Gain
+stays fixed for the take.
 
 Audio may clip before the volume control, which a peak limit would not show.
 Phase 1 must find out where gain acts on this player and test for flat-topped
@@ -151,8 +153,9 @@ and the owner picks one in review.
 ### Stopping
 - **Startup deadline:** if no audio arrives within 15 minutes, stop and alert.
   Waiting for play does not count against the capture cap.
-- **Capture cap,** from the first audio: the tape length on the card plus 15
-  minutes, or 135 minutes if unknown.
+- **Capture cap,** from the first audio: 1.5 times the tape length on the card
+  plus 15 minutes, or 195 minutes if unknown. A take may start anywhere on the
+  tape, so the cap leaves time for the side it started on to play whole.
 - **Silence (10 minutes) and repeats** only raise an alert suggesting a stop,
   until automatic stopping passes its phase 3 test. The repeat check compares the
   latest few minutes with the start (auto-reverse loops forever).
@@ -170,6 +173,7 @@ not.
   sides before the owner accepts.
 - Playback happens only when the owner asks. If the speakers are muted, ask
   before unmuting, and restore mute and volume afterwards.
+- A take may start mid-side. A side is taken from the pass that holds it whole.
 - Each accepted side is stored as a take and an exact sample range. A missing
   side is recorded as absent. A side may not cross a gap. Cuts are generous.
   Blank stretches inside a side are allowed.

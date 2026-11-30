@@ -1,4 +1,5 @@
 import errno
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from takes import (
 )
 
 from spool import reconcile as reconcile_module
+from spool.faults import RESERVE_FILE
 from spool.lock import RecordingLock
 from spool.notice import Notice
 from spool.reconcile import reconcile
@@ -513,3 +515,73 @@ def test_unlistable_takes_are_reported(tmp_path, monkeypatch, reports):
 def test_missing_library_has_nothing_to_recover(tmp_path, reports):
     assert run(tmp_path / "none", reports) == ()
     assert not (tmp_path / "none").exists()
+
+
+def reserve_of(folder):
+    """A disk reserve as a recorder that was killed leaves it behind."""
+    path = folder / RESERVE_FILE
+    path.write_bytes(bytes(4096))
+    return path
+
+
+def test_reserve_of_a_dead_take_is_removed(tmp_path, reports):
+    folder = dead_take(make_tape(tmp_path))
+    reserve = reserve_of(folder)
+    assert len(run(tmp_path, reports)) == 1
+    assert not reserve.exists() and reports == []
+
+
+@pytest.mark.parametrize("record", ["complete", "missing", "damaged"])
+def test_reserve_of_any_take_that_is_not_live_is_removed(tmp_path, reports, record):
+    folder = create_take_dir(make_tape(tmp_path), 1)
+    if record == "complete":
+        save_take(folder, TakeRecord(1, "recorded", "complete", "owner"))
+    elif record == "damaged":
+        (folder / RECORD_FILE).write_text("{")
+    (folder / "kept.txt").write_text("the owner's")
+    before = snapshot(tmp_path)
+    reserve = reserve_of(folder)
+
+    run(tmp_path, reports)
+
+    assert not reserve.exists()
+    assert snapshot(tmp_path) == before
+
+
+def test_reserve_of_the_live_take_is_kept(tmp_path, reports):
+    tape = make_tape(tmp_path)
+    live, dead = dead_take(tape, 2), dead_take(tape, 1)
+    kept, removed = reserve_of(live), reserve_of(dead)
+    with RecordingLock.acquire(tmp_path) as lock:
+        lock.describe("002", 2)
+        run(tmp_path, reports)
+    assert kept.exists() and not removed.exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "folder"])
+def test_a_reserve_that_is_not_a_plain_file_is_left(tmp_path, reports, kind):
+    folder = dead_take(make_tape(tmp_path))
+    reserve = folder / RESERVE_FILE
+    if kind == "symlink":
+        (tmp_path / "mine").write_text("mine")
+        reserve.symlink_to(tmp_path / "mine")
+    else:
+        reserve.mkdir()
+    run(tmp_path, reports)
+    assert os.path.lexists(reserve) and reports == []
+
+
+def test_a_reserve_that_cannot_be_removed_is_reported(tmp_path, reports, monkeypatch):
+    folder = dead_take(make_tape(tmp_path))
+    reserve_of(folder)
+    unlink = Path.unlink
+
+    def refuse(path, *args, **kwargs):
+        if path.name == RESERVE_FILE:
+            raise OSError(errno.EACCES, "refused")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    assert len(run(tmp_path, reports)) == 1  # recovered all the same
+    [report] = reports
+    assert "tape 002 take 01" in report and RESERVE_FILE in report

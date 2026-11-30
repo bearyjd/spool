@@ -6,8 +6,11 @@ RATE = 48_000
 CHANNELS = 2
 BYTES_PER_FRAME = 4  # 16-bit stereo
 
-CAP_MARGIN_S = 15 * 60  # allowed beyond the tape length on the card
-CAP_UNKNOWN_LENGTH_S = 135 * 60
+# A take may start anywhere on the tape, so the cap allows half the tape again:
+# enough for the side the take started on to play whole once more.
+CAP_TAPE_FACTOR = 1.5
+CAP_MARGIN_S = 15 * 60  # allowed beyond that
+CAP_UNKNOWN_TAPE_MINUTES = 120  # assumed when the card gives no length
 
 LOCK_RETRY_S = 0.5  # how long to try for the recording lock before giving up
 LOCK_POLL_S = 0.05
@@ -55,6 +58,5 @@ class Limits:
 
 def cap_seconds(tape_minutes: int | None) -> float:
     """The longest capture allowed, counted from the first audio."""
-    if tape_minutes is None:
-        return float(CAP_UNKNOWN_LENGTH_S)
-    return float(tape_minutes * 60 + CAP_MARGIN_S)
+    minutes = CAP_UNKNOWN_TAPE_MINUTES if tape_minutes is None else tape_minutes
+    return minutes * 60 * CAP_TAPE_FACTOR + CAP_MARGIN_S

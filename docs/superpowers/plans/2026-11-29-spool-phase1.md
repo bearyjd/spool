@@ -17,7 +17,7 @@
 - No audio from any other input may reach a master. Spool never falls back to another microphone.
 - A take is `complete` only after its data is durably on disk.
 - Calibration target: peaks between -9 and -6 dBFS with no full-scale samples. Gain stays fixed for the take.
-- Startup deadline 15 minutes. Capture cap from first audio: tape length + 15 minutes, or 135 minutes if unknown. Long silence (10 minutes) and repeats only alert.
+- Startup deadline 15 minutes. Capture cap from first audio: 1.5 x tape length + 15 minutes, or 195 minutes if unknown. Long silence (10 minutes) and repeats only alert.
 - Library default `~/Music/tapes`; refused if its resolved path is inside a source checkout. Temporary files and logs stay in the library.
 - Nothing leaves the machine. Phase 1 needs no network after `uv sync`, and does not depend on `spool setup`.
 - Public repository: no family names, tape contents, private project names, audio or transcripts. Test fixtures are generated in code.
@@ -93,7 +93,7 @@ If `pyproject.toml` already exists on `main` (the side-detector work merged), ex
 
 ```python
 def test_cap_seconds():
-    assert cap_seconds(60) == 75 * 60 and cap_seconds(None) == 135 * 60
+    assert cap_seconds(60) == 105 * 60 and cap_seconds(None) == 195 * 60
     assert Limits().startup_s == 900 and Limits().silence_s == 600
 
 def test_refuses_library_inside_checkout_even_via_symlink(tmp_path): ...
