@@ -246,6 +246,40 @@ def test_a_byte_rate_that_cannot_be_derived_leaves_the_header_unchecked(
     assert find_header_problem(path) is None
 
 
+@pytest.mark.parametrize(
+    "claimed_seconds, held_seconds, analysed_seconds",
+    [(30, 90, 30), (90, 90, 90), (90, 45, 45), (0, 90, 90)],
+    ids=["understated", "whole", "cut-short", "claims-nothing"],
+)
+def test_no_byte_rate_or_block_align_is_warned_about(
+    tmp_path, capsys, claimed_seconds, held_seconds, analysed_seconds
+):
+    path = write_wav(tmp_path / "a.wav", [programme(40), quiet(10), programme(40)])
+    claim_data_size(path, claimed_seconds * BYTES_PER_SECOND)
+    cut_to(path, held_seconds)
+    zero_fields(path, BYTE_RATE_FIELD, BLOCK_ALIGN_FIELD)
+
+    assert main([str(path), "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert payload["analysed_seconds"] == analysed_seconds
+    assert payload["warnings"] == [
+        (
+            "the WAV header gives no byte rate or block align; the audio length it "
+            "claims cannot be checked, and audio may be left out of the analysis"
+        )
+    ]
+    assert "cannot be checked" in captured.err
+
+
+def test_a_stated_byte_rate_is_enough_to_check_a_header(tmp_path, capsys):
+    path = write_wav(tmp_path / "a.wav", [programme(40), quiet(10)])
+    zero_fields(path, BLOCK_ALIGN_FIELD)
+
+    assert report(capsys, path)["warnings"] == []
+
+
 def state_byte_rate(path, byte_rate):
     """Overwrite the byte rate the header gives."""
     offset, size = BYTE_RATE_FIELD

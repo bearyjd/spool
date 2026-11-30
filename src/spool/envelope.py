@@ -19,6 +19,7 @@ from spool.wav import (
     OverclaimingHeader,
     StaleHeader,
     find_header_problem,
+    states_no_frame_size,
 )
 
 FFMPEG = "ffmpeg"
@@ -28,6 +29,10 @@ BLOCK_FRAMES = int(SAMPLE_RATE * BLOCK_SECONDS)
 HIGHPASS_HZ = 20  # removes the DC offset some capture devices add
 FLOOR_DB = -120.0  # stands in for digital silence (-inf) and undefined levels
 ERROR_TAIL_CHARS = 500
+UNCHECKABLE_HEADER = (
+    "the WAV header gives no byte rate or block align; the audio length it claims "
+    "cannot be checked, and audio may be left out of the analysis"
+)
 
 _FILTERS = ",".join(
     (
@@ -123,9 +128,10 @@ def _command(executable: str, path: Path, ignore_length: bool) -> list[str]:
     ]
 
 
-def _check_header(path: Path) -> HeaderProblem | None:
+def _check_header(path: Path) -> tuple[HeaderProblem | None, bool]:
+    """How the header disagrees with the file, and whether it cannot be checked."""
     try:
-        return find_header_problem(path)
+        return find_header_problem(path), states_no_frame_size(path)
     except OSError as error:
         raise UnreadableAudioError(f"could not read audio from {path}: {error}") from error
 
@@ -164,9 +170,11 @@ def iter_blocks(
     executable = shutil.which(FFMPEG)
     if executable is None:
         raise MissingFfmpegError(f"{FFMPEG} was not found; install it and try again")
-    problem = _check_header(path)
+    problem, uncheckable = _check_header(path)
     if problem is not None:
         warn(_header_warning(problem))
+    if uncheckable:
+        warn(UNCHECKABLE_HEADER)
     if on_stale is not None and isinstance(problem, StaleHeader):
         on_stale(problem)
     # stderr goes to a file: an unread pipe could fill up and stall ffmpeg.

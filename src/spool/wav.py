@@ -187,6 +187,37 @@ def find_stale_header(path: Path, unstated_byte_rate: int = 0) -> StaleHeader | 
     return problem if isinstance(problem, StaleHeader) else None
 
 
+def _no_frame_size(file: BinaryIO) -> bool:
+    header = file.read(RIFF_HEADER_BYTES)
+    if header[:4] != b"RIFF" or header[8:] != b"WAVE":
+        return False
+    position, unstated = RIFF_HEADER_BYTES, False
+    while (chunk := _chunk_at(file, position)) is not None:
+        name, size = chunk
+        body = position + CHUNK_HEADER.size
+        if name == b"data":
+            return unstated
+        if name == b"fmt ":
+            file.seek(body + RATE_FIELDS_OFFSET)
+            fields = file.read(RATE_FIELDS.size)
+            if len(fields) == RATE_FIELDS.size:
+                _, byte_rate, block_align = RATE_FIELDS.unpack(fields)
+                unstated = byte_rate == 0 and block_align == 0
+        position = body + size + size % 2
+    return False
+
+
+def states_no_frame_size(path: Path) -> bool:
+    """Whether the header gives neither a byte rate nor a block align.
+
+    Nothing then says how long the claimed audio is, so ``find_header_problem``
+    checks such a header only when it is given a rate. Raises OSError if the file
+    cannot be read.
+    """
+    with path.open("rb") as file:
+        return _no_frame_size(file)
+
+
 def _audio_chunk_name_at(file: BinaryIO, position: int) -> str | None:
     chunk = _chunk_at(file, position)
     if chunk is None or chunk[0] not in AUDIO_CHUNK_NAMES:
