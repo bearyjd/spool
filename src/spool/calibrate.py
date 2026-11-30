@@ -146,6 +146,14 @@ def _read_gain(mixer: Mixer, identity: Identity) -> float:
     return gain
 
 
+def _try_read_gain(mixer: Mixer, identity: Identity) -> float | None:
+    """The volume, or None for a caller that has already failed and carries on."""
+    try:
+        return _read_gain(mixer, identity)
+    except (SourceError, OSError):
+        return None
+
+
 def _near(found: float, wanted: float, limits: Limits) -> bool:
     return abs(found - wanted) <= limits.gain_tolerance_db
 
@@ -216,14 +224,20 @@ def _heard_nothing(
     """Fail a calibration that ended in silence, with the volume as it began.
 
     Silence raises the volume as far as it goes, which no take should start at.
+    The mixer is asked where the volume is: a change that raised may have been
+    made, leaving the volume in ``result`` out of date.
     """
-    gain_db, wrong = result.gain_db, None
-    if gain_db != start_db:
+    found = _try_read_gain(mixer, identity)
+    gain_db, wrong = result.gain_db if found is None else found, None
+    if found != start_db:
         try:
             gain_db, wrong = _change_gain(mixer, identity, start_db, limits)
         except (SourceError, OSError) as error:
-            wrong = f"the input volume could not be put back to {start_db:.1f} dB"
-            wrong = f"{wrong}: {error}"
+            after = _try_read_gain(mixer, identity)  # it may have been made too
+            gain_db = gain_db if after is None else after
+            if after != start_db:
+                wrong = f"the input volume could not be put back to {start_db:.1f} dB"
+                wrong = f"{wrong}: {error}"
     problems = (NO_AUDIO, *failures, *((wrong,) if wrong else ()))
     return replace(result, ok=False, gain_db=gain_db, problems=problems)
 

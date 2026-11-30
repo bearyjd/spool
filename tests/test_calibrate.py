@@ -417,6 +417,70 @@ def test_a_volume_that_cannot_be_put_back_is_reported(failure, words):
     assert result.gain_db == 12.0
 
 
+class FlakyMixer(FakeMixer):
+    """Raises on the numbered calls of get_db and set_db, once a set is made.
+
+    ``gets`` counts the reads after the first set. ``sets`` numbers the sets,
+    each of which changes the volume before it raises.
+    """
+
+    def __init__(self, gets: Container[int] = (), sets: Container[int] = ()) -> None:
+        super().__init__()
+        self.bad_gets, self.bad_sets = gets, sets
+        self.set_count = self.get_count = 0
+
+    def get_db(self, identity: Identity) -> float:
+        found = super().get_db(identity)
+        if self.set_count:
+            self.get_count += 1
+            if self.get_count in self.bad_gets:
+                raise OSError("read failed")
+        return found
+
+    def set_db(self, identity: Identity, db: float) -> None:
+        super().set_db(identity, db)
+        self.set_count += 1
+        if self.set_count in self.bad_sets:
+            raise OSError("set failed")
+
+
+@pytest.mark.parametrize(
+    "faults",
+    [
+        {"gets": [1]},  # the read-back of the first change
+        {"sets": [1]},  # the first change, after it was made
+        {"gets": [1, 2]},  # and the read before putting the volume back
+        {"gets": [1, 3]},  # and the read-back of putting it back
+        {"sets": [1, 2]},  # both changes, each after it was made
+    ],
+)
+def test_a_change_that_raised_is_still_put_back(faults):
+    bench = Bench(FlakyMixer(**faults), left_db=SILENT)
+    result = bench.run()
+    assert no_audio(result) and len(result.problems) == 2, result.problems
+    assert "could not finish" in result.problems[1]
+    assert bench.sets() == [12.0, 0.0]
+    assert result.gain_db == bench.mixer.db == 0.0
+
+
+@pytest.mark.parametrize(
+    ("bad_gets", "stream_lost"),
+    [
+        (range(3, 100), True),  # the first change was read back
+        ([1, *range(3, 100)], False),  # only the read before putting it back works
+    ],
+)
+def test_a_volume_put_back_but_never_read_again_is_reported(bad_gets, stream_lost):
+    bench = Bench(FlakyMixer(gets=bad_gets), left_db=SILENT)
+    if stream_lost:
+        bench.stream.after[3] = StreamLost("it was unplugged")
+    result = bench.run()
+    assert no_audio(result) and len(result.problems) == 3, result.problems
+    assert "could not be put back to 0.0 dB: read failed" in result.problems[2]
+    assert bench.sets() == [12.0, 0.0]
+    assert result.gain_db == 12.0  # the last volume that could be read
+
+
 def test_quiet_healthy_channel_passes():
     result = Bench(left_db=-10.0, right_db=-25.0).run()
     assert result.ok and result.problems == ()
