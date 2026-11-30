@@ -304,7 +304,8 @@ def wait_for_player(
     ``armed`` is given a stream's overrun count as soon as it has been drained;
     the last count given is that of the stream returned. ``refused`` is given,
     after each try that did not succeed, why the player that was found cannot be
-    recorded, or None if it is absent. Each new reason is logged.
+    recorded, or None if it is absent or could not be looked for. Each new reason
+    is logged.
     """
     last: str | None = None
     while not _wait_over(deps, deadline):
@@ -312,8 +313,7 @@ def wait_for_player(
             found = _try_resume(identity, gain_db, deps, limits, deadline, armed)
         except (SourceError, OSError) as error:  # nothing is learnt of the player
             logger.info("the player is not back yet: %s", error)
-            last = None
-            refused(last)  # an earlier reason may no longer hold
+            refused(None)  # an earlier reason may no longer hold
         else:
             if isinstance(found, tuple):
                 return found

@@ -812,6 +812,23 @@ def test_a_refusal_is_forgotten_once_the_player_cannot_be_looked_for(tmp_path):
     assert message == GONE
 
 
+def test_a_lookup_that_fails_now_and_then_does_not_repeat_the_warning(
+    tmp_path, caplog
+):
+    def hold_and_fail_every_other_look(player, clock):
+        player.open_error = PlayerBusy("held")
+
+        def look():
+            if int(clock()) % 2:
+                raise OSError("no tool")
+            return type(player).find(player)
+
+        player.find = look  # this runs after every sleep, so wrap only once
+
+    gave_up_after_a_loss(tmp_path, hold_and_fail_every_other_look)
+    assert len(warned(caplog)) == 1
+
+
 @pytest.mark.parametrize("held_s", [0.0, 2.0], ids=["never-found", "found-then-gone"])
 def test_a_player_that_is_away_is_still_said_not_to_have_come_back(tmp_path, held_s):
     def hold_then_unplug(player, clock):

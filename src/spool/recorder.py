@@ -262,7 +262,8 @@ class _Capture:
     def _gave_up(self, reason: str, refusal: str | None) -> End:
         """How a wait without result ends the take: for the fault's ``reason``.
 
-        ``refusal`` says why the player, if still there, could not be recorded.
+        ``refusal`` says why the player, if found by the last try, could not be
+        recorded.
         """
         if self._stop():
             return End(reason)
