@@ -379,8 +379,8 @@ def _deps(session: _Session, log: Path, confirmed: Callable[[], bool]) -> Deps:
     io, terminal = session.io, session.terminal
 
     def notify(notice: Notice) -> None:
-        terminal.end_progress()
         io.alerter(notice)  # first: it waits for neither the terminal nor the disk
+        terminal.end_progress()
         _append_log(log, notice)
 
     def show(seconds: float, peak: float) -> None:

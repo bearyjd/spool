@@ -512,6 +512,16 @@ def test_a_lock_file_that_is_not_spools_own_refuses_to_record(rig, deadline, mak
     assert master.read_bytes() == b"a master"
 
 
+def test_an_alert_goes_out_before_the_terminal_is_waited_for(rig, monkeypatch):
+    order = []
+    monkeypatch.setattr(
+        record_cmd.Terminal, "end_progress", lambda self: order.append("terminal")
+    )
+    unplug_in_take(rig)
+    assert rig.record(alerter=lambda notice: order.append("alert")) == 0
+    assert order[:2] == ["alert", "terminal"]
+
+
 def test_logs_that_cannot_be_made_refuse_before_the_take(rig):
     (rig.tape / "logs").write_text("mine")
     assert rig.record() == 1
