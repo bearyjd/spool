@@ -35,7 +35,7 @@
 | Wait for the same player to return | 300 s |
 | "First audio" | After a 20 Hz high-pass, the louder channel's RMS above -55 dBFS for 3 s (0.25 s blocks), or the owner presses Enter to confirm play. The startup timer runs from arming. |
 | Dead channel | One channel below -68 dBFS RMS or all zeros while the other is above -45, for 10 s. A channel 10–15 dB quieter is healthy. |
-| Clipping | Any full-scale sample, or at least 3 flat runs of 8 or more identical samples at the window's extreme (peak at least -12 dBFS) within 1 s |
+| Clipping | Any full-scale sample, or at least 3 flat runs of 8 or more identical samples (peak at least -12 dBFS), starting within 1 s of each other, each at the highest or lowest value its channel holds from the start of the first run to the end of the last |
 | Exact zeros | Both channels zero for 1 s |
 | Long silence | After first audio, at least 90% of 0.25 s blocks in a rolling 10 minutes below -55 dBFS RMS on both channels, so clicks on blank tape do not reset it |
 | Disk | Preflight needs (900 s + cap) × 192000 bytes + 1 GiB free. Checked every 10 s: alert below 1 GiB, stop below 512 MiB. A 16 MiB reserve file frees space to save state. |
@@ -159,7 +159,7 @@ def test_short_write_is_completed_and_enospc_propagates(tmp_path): ...
 - `Segment(file: str, frames: int, gap_before_s: float | None)` — `0.0` for the first, `None` for unknown
 - `TakeRecord(number: int, source: str, status: str, stop_reason: str | None=None, segments=(), gain_db: float | None=None, calibration: dict | None=None, notices=(), flags=(), source_sha256=())` — `source`: `recorded|imported`; `status`: `recording|complete|interrupted`
 - Stop reasons: `owner, cap` end `complete`; `startup_timeout, disconnect, stall, moved, disk_full, terminated, error, killed` end `interrupted`. `finish(record, reason) -> TakeRecord` applies that, and adds flag `possibly_truncated` for `cap, disconnect, stall, moved`
-- Flags: `possibly_truncated, gap, clipping, channel_lost, overrun, gain_changed, calibration_override, no_programme`; `add_notice(record, notice) -> TakeRecord` adds the matching flag (`resumed` adds `gap`). `no_programme` has no notice: the recorder adds it at the end of a take whose audio never counted as first audio (play confirmation aside); a take without audio, or recovered after a crash, is not judged
+- Flags: `possibly_truncated, gap, clipping, channel_lost, overrun, gain_changed, calibration_override, possible_dropout, no_programme`; `add_notice(record, notice) -> TakeRecord` adds the matching flag (`resumed` adds `gap`). `no_programme` has no notice: the recorder adds it at the end of a take whose audio never counted as first audio (play confirmation aside); a take without audio, or recovered after a crash, is not judged
 - `next_take_number(tape) -> int`; `create_take_dir(tape, number) -> Path` (`takes/01`, exclusive); `save_take(take_dir, record)`; `load_take(take_dir) -> TakeRecord`
 - `Busy`; `RecordingLock.acquire(root) -> RecordingLock` (context manager, `flock` on `<root>/.record.lock`); `.describe(tape: str, take: int)`; `active_take(root) -> tuple[str, int] | None`
 - `reconcile(root: Path, save=save_take) -> tuple[tuple[str, TakeRecord], ...]` — newly recovered takes
