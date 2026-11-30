@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -10,8 +11,10 @@ from spool.audio import make_backend
 from spool.audio.base import SourceError
 from spool.card import Card, encode_card, save_new
 from spool.fsutil import fsync_dir, write_json
+from spool.importer import ImportRefused, import_take
 from spool.library import STATE_FILE, LibraryError, is_spool_tape, tape_dir
 from spool.limits import Limits
+from spool.lock import Busy
 from spool.reconcile import recover_and_warn
 from spool.record_cmd import detect_container, terminal_io
 from spool.record_cmd import record as record_tape
@@ -101,12 +104,58 @@ def _status(settings: Settings) -> int:
     return 0
 
 
+def _import(settings: Settings, options: argparse.Namespace) -> int:
+    number = options.number
+    tape_dir(settings.library, number)  # refuses all but a tape number
+    # Not the resolved folder: the lock is that of the library holding the name.
+    record, added = import_take(
+        settings.library / number, options.files, options.gaps or ()
+    )
+    take = f"take {record.number:02d} of tape {number}"
+    if added:
+        print(f"imported {take}; the originals are unchanged")
+    else:
+        print(f"these files are already imported as {take}; nothing changed")
+    return 0
+
+
 def _record(settings: Settings, number: str) -> int:
     backend = make_backend(settings)
     # Should a thread log after the recording has ended, stderr must not get it.
     logging.getLogger().addHandler(logging.NullHandler())
     surroundings = terminal_io(sys.stdin.fileno(), sys.stdout, detect_container())
     return record_tape(number, settings, backend, surroundings, Limits())
+
+
+def _gap(text: str) -> float | None:
+    """The seconds missing at a join, or None if that is unknown."""
+    if text == "unknown":
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = math.nan
+    if not 0 <= seconds < math.inf:
+        raise argparse.ArgumentTypeError(
+            f"a gap is 0 or more seconds, or unknown, not {text!r}"
+        )
+    return seconds
+
+
+def _add_import(commands: argparse._SubParsersAction) -> None:
+    command = commands.add_parser("import", help="copy raw captures in as a take")
+    command.add_argument("number", help="the number of an existing tape")
+    command.add_argument(
+        "files", nargs="+", type=Path, metavar="FILE", help="WAV files, in order"
+    )
+    command.add_argument(
+        "--gap",
+        dest="gaps",
+        action="append",
+        type=_gap,
+        metavar="SECONDS|unknown",
+        help="audio missing at a join: one per join, or none (all unknown)",
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -117,6 +166,7 @@ def _parser() -> argparse.ArgumentParser:
     capture = commands.add_parser("record", help="record a new take of a tape")
     capture.add_argument("number", help="the number of an existing tape")
     commands.add_parser("status", help="show every tape, recovering unfinished takes")
+    _add_import(commands)
     return parser
 
 
@@ -128,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
             return _status(settings)
         if options.command == "record":
             return _record(settings, options.number)
+        if options.command == "import":
+            return _import(settings, options)
         return _new(settings, options.number)
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
@@ -135,7 +187,14 @@ def main(argv: list[str] | None = None) -> int:
     except EOFError:
         print("\nerror: input ended before the question was answered", file=sys.stderr)
         return ERROR_EXIT
-    except (LibraryError, SourceError, OSError, ValueError) as error:
+    except (
+        Busy,
+        ImportRefused,
+        LibraryError,
+        SourceError,
+        OSError,
+        ValueError,
+    ) as error:
         print(f"error: {error}", file=sys.stderr)
         return ERROR_EXIT
 

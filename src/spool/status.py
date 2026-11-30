@@ -12,7 +12,7 @@ from spool.library import (
 )
 from spool.limits import RATE
 from spool.lock import is_live
-from spool.take import TakeRecord, load_take, take_dirs
+from spool.take import TakeRecord, load_take, partial_dirs, take_dirs
 
 # A tape's step is that of the first of these states any of its takes is in.
 STEPS = (
@@ -97,6 +97,12 @@ def _take(root: Path, number: int, take_dir: Path) -> _Take:
         return _Take("unusable", (f"{label}cannot read the record: {error}",))
 
 
+def _unfinished_import(folder: Path) -> str:
+    # Never deleted: it may belong to an import that is still copying.
+    where = _shown(str(folder))
+    return f"  unfinished import in {where} (still running, or cut off); left as it is"
+
+
 def _step(takes: tuple[_Take, ...]) -> str:
     states = {take.state for take in takes}
     return next((step for state, step in STEPS if state in states), NO_TAKE)
@@ -108,14 +114,15 @@ def _folder(root: Path, folder: Path) -> tuple[str, ...]:
     try:
         if not is_managed_tape(folder):
             return (f"{shown}  not managed by Spool",)
+        tape = tape_dir(root, name)
         takes = tuple(
-            _take(root, number, take_dir)
-            for number, take_dir in take_dirs(tape_dir(root, name))
+            _take(root, number, take_dir) for number, take_dir in take_dirs(tape)
         )
+        partials = tuple(_unfinished_import(path) for path in partial_dirs(tape))
     except (LibraryError, OSError) as error:
         return (f"{shown}  cannot be read: {error}",)
     lines = (line for take in takes for line in take.lines)
-    return (f"{shown}  {_step(takes)}", *lines)
+    return (f"{shown}  {_step(takes)}", *lines, *partials)
 
 
 def render_status(root: Path) -> str:

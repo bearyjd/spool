@@ -276,3 +276,29 @@ def test_library_without_tapes(tmp_path, name):
         root.mkdir()
     assert render_status(root) == f"No tapes in {root}"
     assert root.exists() == (name == "empty")
+
+
+def test_status_reports_leftover_partial_imports_and_keeps_them(tmp_path):
+    tape = make_tape(tmp_path)
+    add_take(tape, 1)
+    left = tape / "takes" / ".partial-0a1b"
+    left.mkdir()
+    (left / "seg-001.wav").write_bytes(b"half")
+    odd = tape / "takes" / ".partial-\x1b[2J"
+    odd.mkdir()
+    (tape / "takes" / ".other").mkdir()
+    only = make_tape(tmp_path, "003")
+    (only / "takes" / ".partial-ffff").mkdir()
+    before = snapshot(tmp_path)
+
+    reconcile(tmp_path)
+    text = render_status(tmp_path)
+
+    assert f"unfinished import in {left}" in text
+    assert "left as it is" in text
+    assert "\x1b" not in text
+    assert ".other" not in text
+    assert step_of(text, "002") == "captured"
+    assert step_of(text, "003") == "no take"
+    assert text.count("unfinished import") == 3
+    assert snapshot(tmp_path) == before

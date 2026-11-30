@@ -11,6 +11,8 @@ from spool.notice import Notice
 RECORD_FILE = "take.json"
 RECORD_VERSION = 1
 TAKES_FOLDER = "takes"
+# Starts the name of the folder an import copies into before it is a take.
+PARTIAL_PREFIX = ".partial-"
 TAKE_NAME = re.compile(r"[0-9]+")
 SEGMENT_NAME = re.compile(r"seg-([0-9]{3,})\.wav")
 
@@ -122,15 +124,27 @@ def take_dirs(tape: Path) -> tuple[tuple[int, Path], ...]:
     )
 
 
+def partial_dirs(tape: Path) -> tuple[Path, ...]:
+    """A tape's folders of imports that have not finished, by name."""
+    try:
+        entries = tuple((tape / TAKES_FOLDER).iterdir())
+    except FileNotFoundError:
+        return ()
+    return tuple(
+        sorted(
+            entry
+            for entry in entries
+            if entry.name.startswith(PARTIAL_PREFIX) and entry.is_dir()
+        )
+    )
+
+
 def next_take_number(tape: Path) -> int:
     return max((number for number, _ in take_dirs(tape)), default=0) + 1
 
 
-def create_take_dir(tape: Path, number: int) -> Path:
-    """Make the folder of a new take, durably.
-
-    Raises FileExistsError rather than reuse one.
-    """
+def ensure_takes_folder(tape: Path) -> Path:
+    """The checked folder of a tape's takes, made durably if it is missing."""
     takes = tape / TAKES_FOLDER
     try:
         takes.mkdir()
@@ -138,7 +152,15 @@ def create_take_dir(tape: Path, number: int) -> Path:
         pass
     else:
         fsync_dir(tape)
-    folder = safe_path(takes) / take_folder_name(number)
+    return safe_path(takes)
+
+
+def create_take_dir(tape: Path, number: int) -> Path:
+    """Make the folder of a new take, durably.
+
+    Raises FileExistsError rather than reuse one.
+    """
+    folder = ensure_takes_folder(tape) / take_folder_name(number)
     folder.mkdir()
     fsync_dir(folder.parent)
     return folder
