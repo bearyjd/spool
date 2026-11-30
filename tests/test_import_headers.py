@@ -140,3 +140,45 @@ def test_a_header_claiming_no_audio_is_refused_before_a_tag_or_zeros(
     source.write_bytes(wav_bytes(frames=0) + tail)
 
     assert_refused_as_stale(tape, source)
+
+
+@pytest.mark.parametrize(
+    "tail, found",
+    [
+        (wav_bytes(seed=7), "RIFF"),  # cat a.wav b.wav
+        (wav_bytes(seed=7)[:-400], "RIFF"),
+        (b"RF64\xff\xff\xff\xffWAVE" + HIDDEN, "RF64"),
+        (chunk(b"data", HIDDEN), "data"),
+        (chunk(b"junk", b"odd") + chunk(b"data", HIDDEN), "data"),
+        (chunk(b"junk", b"odd")[:-1] + chunk(b"data", HIDDEN), "data"),
+        (chunk(b"LIST", b"INFO") + wav_bytes(seed=7) + TAG_BLOCK, "RIFF"),
+    ],
+    ids=[
+        "appended-wav",
+        "appended-cut-wav",
+        "appended-rf64",
+        "second-data",
+        "odd-chunk-data",
+        "unpadded-chunk-data",
+        "chunk-wav-tag",
+    ],
+)
+def test_a_file_with_more_audio_after_the_first_stretch_is_refused(
+    tape, source, tail, found
+):
+    source.write_bytes(wav_bytes() + tail)
+    content = source.read_bytes()
+
+    with pytest.raises(ImportRefused, match=rf"source\.wav: a '{found}' chunk"):
+        import_take(tape, [source], ())
+
+    assert entries(tape) == []
+    assert source.read_bytes() == content
+
+
+def test_metadata_chunks_of_odd_length_are_imported(tape, source):
+    names = (b"LIST", b"id3 ", b"bext", b"JUNK")
+    tail = b"".join(chunk(name, b"data RIFF RF64.") for name in names)
+    source.write_bytes(wav_bytes() + tail + TAG_BLOCK)
+
+    assert_imported(tape, source)

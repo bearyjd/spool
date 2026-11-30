@@ -34,7 +34,7 @@ from spool.take import (
     take_dirs,
     take_folder_name,
 )
-from spool.wav import find_stale_header
+from spool.wav import find_later_audio_chunk, find_stale_header
 
 SAMPLE_BYTES = BYTES_PER_FRAME // CHANNELS
 COPY_BYTES = 1024 * 1024
@@ -117,6 +117,13 @@ def _told_apart(first: float, second: float) -> tuple[str, str]:
 
 
 def _checked_frames(path: Path) -> int:
+    later = find_later_audio_chunk(path)
+    if later is not None:
+        raise ImportRefused(
+            f"{path}: a '{later}' chunk follows the first stretch of audio, so the "
+            "file holds a second stretch or another WAV appended to it, and only "
+            "the first would be imported. The file was not changed."
+        )
     # wave reads a file whose header gives no byte rate, so check that one too,
     # at the rate of the only layout accepted.
     stale = find_stale_header(path, RATE * BYTES_PER_FRAME)

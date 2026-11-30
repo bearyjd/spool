@@ -35,6 +35,8 @@ PRINTABLE = range(0x20, 0x7F)
 TAG_BLOCK_BYTES = 128  # an ID3v1 tag, which comes last in a file
 TAG_MARK = b"TAG"
 MAX_ZERO_PADDING_BYTES = 4096  # a longer run of zeros may be silent audio
+# Chunks that hold audio: after the first "data" chunk, readers pass over them.
+AUDIO_CHUNK_NAMES = (b"data", b"RIFF", b"RF64")
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,45 @@ def find_stale_header(path: Path, unstated_byte_rate: int = 0) -> StaleHeader | 
     """
     problem = find_header_problem(path, unstated_byte_rate)
     return problem if isinstance(problem, StaleHeader) else None
+
+
+def _audio_chunk_name_at(file: BinaryIO, position: int) -> str | None:
+    chunk = _chunk_at(file, position)
+    if chunk is None or chunk[0] not in AUDIO_CHUNK_NAMES:
+        return None
+    return chunk[0].decode("ascii")
+
+
+def _later_audio_chunk(file: BinaryIO) -> str | None:
+    header = file.read(RIFF_HEADER_BYTES)
+    if header[:4] != b"RIFF" or header[8:] != b"WAVE":
+        return None
+    position, past_audio = RIFF_HEADER_BYTES, False
+    while (chunk := _chunk_at(file, position)) is not None:
+        name, size = chunk
+        if past_audio:
+            if name in AUDIO_CHUNK_NAMES:
+                return name.decode("ascii")
+            if any(byte not in PRINTABLE for byte in name):
+                return None
+        past_audio = past_audio or name == b"data"
+        end = position + CHUNK_HEADER.size + size
+        # The pad byte of an odd length is sometimes left out.
+        if past_audio and size % 2 and (found := _audio_chunk_name_at(file, end)):
+            return found
+        position = end + size % 2
+    return None
+
+
+def find_later_audio_chunk(path: Path) -> str | None:
+    """The name of a chunk holding more audio after the first "data" chunk.
+
+    That is a second "data" chunk or a whole appended file, which a reader of the
+    first "data" chunk never reaches. Returns None if the chunks after the audio
+    lead to none. Raises OSError if the file cannot be read.
+    """
+    with path.open("rb") as file:
+        return _later_audio_chunk(file)
 
 
 def _header(data_bytes: int) -> bytes:
