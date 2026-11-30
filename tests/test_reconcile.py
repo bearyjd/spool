@@ -570,6 +570,21 @@ def test_reserve_of_the_live_take_is_kept(tmp_path, reports):
     assert kept.exists() and not removed.exists()
 
 
+def test_a_take_this_process_holds_is_neither_recovered_nor_unreserved(
+    tmp_path, reports
+):
+    """Even with nothing described: the lock on the folder is enough."""
+    folder = dead_take(make_tape(tmp_path))
+    reserve_of(folder)
+    with RecordingLock.acquire(tmp_path) as lock:
+        lock.hold(folder)
+        before = snapshot(tmp_path)
+        assert run(tmp_path, reports) == ()
+        assert snapshot(tmp_path) == before
+    assert reports == []
+    assert len(run(tmp_path, reports)) == 1  # let go, so it is recovered
+
+
 @pytest.mark.parametrize("kind", ["symlink", "folder"])
 def test_a_reserve_that_is_not_a_plain_file_is_left(tmp_path, reports, kind):
     folder = dead_take(make_tape(tmp_path))

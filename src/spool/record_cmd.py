@@ -348,6 +348,7 @@ def _create_take(
     logs.mkdir(exist_ok=True)  # before the take: without its log none is made
     lock.describe(tape, number)  # before the folder exists, so it is seen as live
     take_dir = create_take_dir(folder, number)
+    lock.hold(take_dir)  # before the record exists, so no one recovers the take
     record = TakeRecord(
         number,
         "recorded",

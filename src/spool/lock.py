@@ -2,10 +2,14 @@
 
 The lock is an ``flock``, so the system drops it when its holder dies. What the
 file says counts only while the lock is held.
+
+The recorder locks the folder of its take as well. That lock belongs to the
+folder itself, so the take is seen to be live from any library that reaches it.
 """
 
 import fcntl
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -19,6 +23,9 @@ from spool.take import TAKES_FOLDER, take_folder_name
 
 LOCK_FILE = ".record.lock"
 DESCRIPTION_BYTES = 1024  # far more than any description takes
+FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY
+
+logger = logging.getLogger(__name__)
 
 
 class Busy(Exception):
@@ -53,14 +60,29 @@ def _try_lock(descriptor: int, kind: int) -> bool:
     return True
 
 
-def _lock_with_retries(descriptor: int, root: Path) -> None:
-    # active_take holds the lock for a moment, so one refusal proves nothing.
+def _lock_with_retries(descriptor: int, refusal: str) -> None:
+    # Whoever looks holds the lock for a moment, so one refusal proves nothing.
     for _ in range(round(LOCK_RETRY_S / LOCK_POLL_S)):
         if _try_lock(descriptor, fcntl.LOCK_EX):
             return
         time.sleep(LOCK_POLL_S)
     if not _try_lock(descriptor, fcntl.LOCK_EX):
-        raise Busy(f"a recording or an import is using the library {root}")
+        raise Busy(refusal)
+
+
+def _lock_folder(folder: Path) -> int:
+    """Lock a take's folder; return the descriptor that holds the lock."""
+    descriptor = os.open(folder, FOLDER_FLAGS)  # no child process inherits it
+    try:
+        _lock_with_retries(descriptor, f"the take folder {folder} is locked")
+    except OSError as error:
+        os.close(descriptor)
+        reason = f"the take folder cannot be locked: {error.strerror}"
+        raise OSError(error.errno, reason, str(folder)) from error
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 class RecordingLock:
@@ -69,13 +91,15 @@ class RecordingLock:
     def __init__(self, descriptor: int, root: Path) -> None:
         self._descriptor: int | None = descriptor
         self._root = root
+        self._take: int | None = None  # holds the lock of the take's folder
 
     @classmethod
     def acquire(cls, root: Path) -> Self:
         """Take the lock of an existing library, or raise ``Busy``."""
         descriptor = _open(root, os.O_RDWR | os.O_CREAT)
         try:
-            _lock_with_retries(descriptor, root)
+            refusal = f"a recording or an import is using the library {root}"
+            _lock_with_retries(descriptor, refusal)
             os.ftruncate(descriptor, 0)  # an earlier holder's description
         except BaseException:
             os.close(descriptor)
@@ -97,10 +121,28 @@ class RecordingLock:
             raise OSError(f"{LOCK_FILE} was only partly written")
         os.ftruncate(self._descriptor, len(content))
 
+    def hold(self, take_dir: Path) -> None:
+        """Lock the take's folder until this lock is released.
+
+        Do this before the take's record is first saved, so that whoever reads a
+        record finds the folder locked. Raises ``Busy`` if someone else keeps it
+        locked, and OSError if it cannot be locked at all.
+        """
+        if self._descriptor is None:
+            raise ValueError("the recording lock has been released")
+        if self._take is not None:
+            raise ValueError("a take folder is already held")
+        self._take = _lock_folder(take_dir)
+
     def release(self) -> None:
-        if self._descriptor is not None:
-            descriptor, self._descriptor = self._descriptor, None
-            os.close(descriptor)
+        take, self._take = self._take, None
+        descriptor, self._descriptor = self._descriptor, None
+        try:
+            if take is not None:
+                os.close(take)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
     def __enter__(self) -> Self:
         return self
@@ -160,14 +202,37 @@ def _is_take(take_dir: Path, tape: Path, live: _Description) -> bool:
         return False  # the recorder has described its take but not yet made it
 
 
-def is_live(root: Path, take_dir: Path) -> bool:
-    """Whether ``take_dir`` is the folder of the take being recorded now.
+def _is_held(take_dir: Path) -> bool:
+    """Whether the folder's lock is held, as a recorder holds it.
 
-    Judged by which folder it is, not what it is called: through links one folder
-    can be reached under several tape and take names, and the tape folder can be
-    renamed while it is recorded. So the described tape folder is looked for by
-    identity, above ``take_dir`` and in the library.
+    True also if the lock cannot be tried: the take is then not shown to be dead.
+    A folder that cannot be opened raises OSError.
     """
+    try:
+        descriptor = os.open(take_dir, FOLDER_FLAGS)
+    except FileNotFoundError:
+        return False
+    try:
+        return not _try_lock(descriptor, fcntl.LOCK_SH)
+    except OSError as error:
+        logger.warning("%s cannot be checked for a recorder: %s", take_dir, error)
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def is_live(root: Path, take_dir: Path) -> bool:
+    """Whether ``take_dir`` is the folder of a take being recorded now.
+
+    A locked folder is live, whichever library its recorder holds. Otherwise the
+    library's own recorder is asked. Its take is judged by which folder it is, not
+    what it is called: through links one folder can be reached under several tape
+    and take names, and the tape folder can be renamed while it is recorded. So
+    the described tape folder is looked for by identity, above ``take_dir`` and in
+    the library.
+    """
+    if _is_held(take_dir):
+        return True
     live = _live_description(root)
     if live is None:
         return False

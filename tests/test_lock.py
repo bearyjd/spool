@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import os
 import subprocess
@@ -17,6 +18,22 @@ from spool.lock import RecordingLock
 
 held = RecordingLock.acquire(Path(sys.argv[1]))
 held.describe("002", 1)
+print("ready", flush=True)
+time.sleep(60)
+"""
+FOLDER_HOLDER = """
+import sys, time
+from pathlib import Path
+from spool.lock import RecordingLock
+
+held = RecordingLock.acquire(Path(sys.argv[1]))
+held.hold(Path(sys.argv[2]))
+print("ready", flush=True)
+time.sleep(60)
+"""
+SLEEPER = """
+import time
+
 print("ready", flush=True)
 time.sleep(60)
 """
@@ -269,6 +286,157 @@ def test_a_lock_file_that_is_a_fifo_is_refused_without_waiting(tmp_path, deadlin
         active_take(tmp_path)
     with pytest.raises(OSError, match="not a regular file"):
         RecordingLock.acquire(tmp_path)
+
+
+def another_library(tmp_path):
+    """A second library, in which nobody records."""
+    other = tmp_path / "other"
+    other.mkdir()
+    return other
+
+
+def test_a_held_take_folder_is_live_from_any_library_until_release(tmp_path):
+    folder = make_take(tmp_path)
+    other = another_library(tmp_path)
+    with RecordingLock.acquire(tmp_path) as held:
+        held.hold(folder)  # nothing described: the folder alone says it
+        assert is_live(tmp_path, folder)
+        assert is_live(other, folder)
+    assert not is_live(tmp_path, folder)
+    assert not is_live(other, folder)
+
+
+def test_holding_a_take_folder_ends_when_the_block_raises(tmp_path):
+    folder = make_take(tmp_path)
+    with pytest.raises(KeyboardInterrupt), RecordingLock.acquire(tmp_path) as held:
+        held.hold(folder)
+        raise KeyboardInterrupt
+    assert not is_live(tmp_path, folder)
+
+
+def test_only_one_take_folder_is_held_and_none_after_release(tmp_path):
+    first, second = make_take(tmp_path), make_take(tmp_path, take="02")
+    held = RecordingLock.acquire(tmp_path)
+    held.hold(first)
+    with pytest.raises(ValueError, match="already"):
+        held.hold(second)
+    held.release()
+    held.release()
+    with pytest.raises(ValueError, match="released"):
+        held.hold(second)
+    assert not is_live(tmp_path, second)
+
+
+def folder_probe(folder):
+    """Hold the folder's lock the way ``is_live`` does while it looks."""
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    return descriptor
+
+
+def test_holding_waits_out_a_passing_probe(tmp_path, monkeypatch):
+    folder = make_take(tmp_path)
+    descriptor = folder_probe(folder)
+    monkeypatch.setattr(lock_module.time, "sleep", lambda _: os.close(descriptor))
+    with RecordingLock.acquire(tmp_path) as held:
+        held.hold(folder)
+        assert is_live(tmp_path, folder)
+
+
+def test_a_take_folder_that_stays_locked_cannot_be_held(tmp_path, no_wait):
+    folder = make_take(tmp_path)
+    descriptor = folder_probe(folder)
+    try:
+        with RecordingLock.acquire(tmp_path) as held, pytest.raises(
+            Busy, match="take folder"
+        ):
+            held.hold(folder)
+    finally:
+        os.close(descriptor)
+    assert sum(no_wait) == pytest.approx(0.5)
+
+
+def test_two_looks_at_a_dead_take_folder_do_not_make_it_live(tmp_path):
+    folder = make_take(tmp_path)
+    descriptor = folder_probe(folder)
+    try:
+        assert not is_live(tmp_path, folder)
+    finally:
+        os.close(descriptor)
+
+
+def test_a_take_folder_that_cannot_be_tried_counts_as_live(
+    tmp_path, monkeypatch, caplog
+):
+    folder = make_take(tmp_path)
+
+    def unsupported(descriptor, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(lock_module.fcntl, "flock", unsupported)
+    assert is_live(tmp_path, folder)
+    assert "No locks available" in caplog.text
+
+
+def test_a_take_folder_that_cannot_be_opened_is_an_error(tmp_path, monkeypatch):
+    folder = make_take(tmp_path)
+    opened = os.open
+
+    def denied(path, *args, **kwargs):
+        if path == folder:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(lock_module.os, "open", denied)
+    with pytest.raises(PermissionError):
+        is_live(tmp_path, folder)
+
+
+def test_a_take_folder_that_is_gone_is_not_live(tmp_path):
+    assert not is_live(tmp_path, tmp_path / "002" / "takes" / "01")
+
+
+def started(script, *args, **options):
+    """A child of this test that has said it is ready."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, *args],
+        stdout=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        **options,
+    )
+    assert child.stdout.readline() == b"ready\n"
+    return child
+
+
+def end(child):
+    child.kill()  # this child only, by its PID
+    child.wait()
+    child.stdout.close()
+
+
+def test_the_take_folder_of_a_dead_recorder_is_free(tmp_path):
+    folder = make_take(tmp_path)
+    other = another_library(tmp_path)
+    child = started(FOLDER_HOLDER, str(tmp_path), str(folder))
+    try:
+        assert is_live(other, folder)
+    finally:
+        end(child)
+    assert not is_live(other, folder)
+    assert not is_live(tmp_path, folder)
+
+
+def test_a_program_started_while_recording_does_not_keep_the_take_live(tmp_path):
+    folder = make_take(tmp_path)
+    with RecordingLock.acquire(tmp_path) as held:
+        held.hold(folder)
+        # close_fds=False: only descriptors made uninheritable are closed.
+        child = started(SLEEPER, close_fds=False)
+    try:
+        assert not is_live(tmp_path, folder)
+        RecordingLock.acquire(tmp_path).release()
+    finally:
+        end(child)
 
 
 def test_library_inside_a_checkout_is_refused(tmp_path):
