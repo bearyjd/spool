@@ -515,15 +515,17 @@ def test_everything_is_synced_before_the_take_appears(tape, sources):
 
 
 @pytest.mark.parametrize("kind", ["file", "dangling link"])
-def test_what_holds_the_next_take_name_is_never_replaced(tape, sources, kind):
+def test_what_takes_the_next_take_name_meanwhile_is_not_replaced(tape, sources, kind):
     target = tape / "takes" / "01"
-    if kind == "file":
-        target.write_bytes(b"mine")
-    else:
-        target.symlink_to(tape / "nowhere")
+
+    def make():
+        if kind == "file":
+            target.write_bytes(b"mine")
+        else:
+            target.symlink_to(tape / "nowhere")
 
     with pytest.raises(ImportRefused, match="already exists"):
-        import_take(tape, [make_wav(sources)], ())
+        import_take(tape, [make_wav(sources)], (), fsync=once(make))
 
     assert target.is_symlink() or target.read_bytes() == b"mine"
 
