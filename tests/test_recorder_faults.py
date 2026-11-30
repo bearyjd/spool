@@ -795,6 +795,23 @@ def test_each_new_reason_for_not_recording_again_is_warned(tmp_path, caplog):
     assert [text.rsplit(": ", 1)[1] for text in warned(caplog)] == ["first", "second"]
 
 
+def test_a_refusal_is_forgotten_once_the_player_cannot_be_looked_for(tmp_path):
+    def hold_then_fail_to_look(player, clock):
+        player.open_error = PlayerBusy("held")
+        find = player.find
+
+        def look():
+            if clock() >= 2.5:
+                raise OSError("no tool")
+            return find()
+
+        player.find = look
+
+    record, message = gave_up_after_a_loss(tmp_path, hold_then_fail_to_look)
+    assert record.stop_reason == "disconnect"
+    assert message == GONE
+
+
 @pytest.mark.parametrize("held_s", [0.0, 2.0], ids=["never-found", "found-then-gone"])
 def test_a_player_that_is_away_is_still_said_not_to_have_come_back(tmp_path, held_s):
     def hold_then_unplug(player, clock):

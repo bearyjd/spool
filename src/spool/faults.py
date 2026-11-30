@@ -312,6 +312,8 @@ def wait_for_player(
             found = _try_resume(identity, gain_db, deps, limits, deadline, armed)
         except (SourceError, OSError) as error:  # nothing is learnt of the player
             logger.info("the player is not back yet: %s", error)
+            last = None
+            refused(last)  # an earlier reason may no longer hold
         else:
             if isinstance(found, tuple):
                 return found
