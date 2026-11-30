@@ -123,7 +123,8 @@ def _checked_frames(path: Path) -> int:
         raise ImportRefused(
             f"{path}: its header declares {declared} s of audio but {held} s follow "
             "where the audio starts. The cause may be a capture that was never "
-            "finished, or extra bytes after the audio such as a tag or padding. "
+            "finished, or extra bytes after the audio, such as a damaged trailer "
+            "or a long run of zeros. "
             "The file was not changed."
         )
     try:

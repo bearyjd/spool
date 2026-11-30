@@ -238,9 +238,24 @@ def test_stale_header_is_refused(tape, sources):
     assert stale.read_bytes().endswith(pcm(FRAMES))
 
 
-# What find_stale_header reports today; a change to it may accept these tails.
+# A final tag and short zero padding are healthy: no reader takes them for audio.
 @pytest.mark.parametrize(
     "tail", [b"TAG" + bytes(125), bytes(100)], ids=["tag", "padding"]
+)
+def test_a_tag_or_short_padding_after_the_audio_is_imported(tape, sources, tail):
+    source = sources / "tailed.wav"
+    source.write_bytes(wav_bytes() + tail)
+
+    record, added = import_take(tape, [source], ())
+
+    copy = tape / "takes" / f"{record.number:02d}" / "seg-001.wav"
+    assert added
+    assert copy.read_bytes() == source.read_bytes() == wav_bytes() + tail
+
+
+# Anything else after the claimed audio may be audio that readers cannot see.
+@pytest.mark.parametrize(
+    "tail", [bytes(range(1, 101)), bytes(5000)], ids=["junk", "long-zeros"]
 )
 def test_trailing_bytes_are_refused_with_an_accurate_message(tape, sources, tail):
     source = sources / "tailed.wav"
@@ -253,8 +268,9 @@ def test_trailing_bytes_are_refused_with_an_accurate_message(tape, sources, tail
     declared, held = re.findall(r"([0-9]+\.[0-9]+) s\b", message)
     assert float(declared) == 0.1
     assert float(held) > float(declared)
-    for words in ("tailed.wav", "header", "never finished", "tag or padding"):
+    for words in ("tailed.wav", "header", "never finished", "long run of zeros"):
         assert words in message
+    assert "tag or padding" not in message
     assert "file was not changed" in message
     assert source.read_bytes() == wav_bytes() + tail
     assert entries(tape) == []
