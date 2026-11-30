@@ -104,6 +104,7 @@ class RecordIO:
     which: Callable[[str], str | None]  # finds a local program
     run: Callable[..., subprocess.CompletedProcess]  # asks the host for one
     calibration_window_s: float = CALIBRATION_WINDOW_S
+    boot_clock: Callable[[], float] | None = None  # runs while the computer sleeps
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,7 @@ def terminal_io(stdin: int, out: TextIO, in_container: bool) -> RecordIO:
         free_bytes=_free_bytes,
         which=shutil.which,
         run=subprocess.run,
+        boot_clock=partial(time.clock_gettime, time.CLOCK_BOOTTIME),
     )
 
 
@@ -431,6 +433,7 @@ def _deps(session: _Session, log: Path, confirmed: Callable[[], bool]) -> Deps:
         free_bytes=io.free_bytes,
         show=show,
         sleep=io.sleep,
+        boot=io.boot_clock,
     )
 
 

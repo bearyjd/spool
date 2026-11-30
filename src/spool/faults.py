@@ -293,6 +293,7 @@ def wait_for_player(
     deadline: float,
     armed: Callable[[int], object] = lambda overruns: None,
     refused: Callable[[str | None], object] = lambda reason: None,
+    polled: Callable[[], object] = lambda: None,
 ) -> tuple[Stream, bytes] | None:
     """Look for the same player each second until it records again.
 
@@ -305,10 +306,11 @@ def wait_for_player(
     the last count given is that of the stream returned. ``refused`` is given,
     after each try that did not succeed, why the player that was found cannot be
     recorded, or None if it is absent or could not be looked for. Each new reason
-    is logged.
+    is logged. ``polled`` is called before each try.
     """
     last: str | None = None
     while not _wait_over(deps, deadline):
+        polled()
         try:
             found = _try_resume(identity, gain_db, deps, limits, deadline, armed)
         except (SourceError, OSError) as error:  # nothing is learnt of the player

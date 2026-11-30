@@ -2,7 +2,8 @@
 
 The take may start anywhere on the tape. Silence and repeats only alert. After a
 disconnect, a stall or a moved stream the same player is waited for, and capture
-resumes into a new segment. A full disk ends the take.
+resumes into a new segment. A full disk ends the take. A sleep of the computer is
+noted and flags the take.
 """
 
 import contextlib
@@ -83,6 +84,9 @@ class Deps:
     fsync: Callable = os.fsync
     write: Callable = os.write
     sleep: Callable[[float], None] = time.sleep
+    # A clock that also runs while the computer sleeps, unlike ``now``. It only
+    # measures sleep; None measures none.
+    boot: Callable[[], float] | None = None
 
 
 def _tell(output: Callable[..., None], *args: object) -> None:
@@ -123,6 +127,8 @@ class _Capture:
         self._full: End | None = None  # set once a close or a save met a full disk
         self._unsaved = False  # a failed save has been reported
         self._space = Space()
+        self._boot_lead_s = self._boot_lead()  # when sleep was last counted
+        self._slept_s = 0.0  # slept since the latest segment was opened
 
     @property
     def _seconds(self) -> float:
@@ -194,6 +200,7 @@ class _Capture:
         return end
 
     def _pass(self) -> End | None:
+        self._check_sleep()
         if end := self._stop():
             return end
         stream = self._stream
@@ -226,6 +233,7 @@ class _Capture:
 
     def _recover(self, identity: Identity, fault: End) -> End | None:
         """Close the segment, alert and wait. None once capture has resumed."""
+        self._check_sleep()  # first: a sleep may be what lost the stream
         if self._armed_at is None:  # the first arming failed
             self._armed_at = self._deps.now()
         try:
@@ -253,9 +261,11 @@ class _Capture:
             min(reconnect_by, since + length),
             overruns.append,
             refusals.append,
+            self._check_sleep,
         )
         if found is None:
             return self._gave_up(fault.reason, refusals[-1])
+        self._check_sleep()  # before the new segment and its gap
         self._resume(*found, overruns[-1])
         return None
 
@@ -333,7 +343,9 @@ class _Capture:
         earlier = self._record.segments
         name = segment_name(len(earlier) + 1)
         # The missing stretch. Late reads can make it seem less than nothing.
-        gap = max(0.0, audio_from - self._accepted_at) if earlier else 0.0
+        # Time asleep is added: the clock that stamps the audio did not run.
+        slept, self._slept_s = self._slept_s, 0.0
+        gap = max(0.0, audio_from - self._accepted_at) + slept if earlier else 0.0
         self._writer = WavWriter(
             self._take_dir / name,
             self._deps.now,
@@ -377,6 +389,31 @@ class _Capture:
     def _deadline(self) -> End | None:
         since, length, end = self._time_limit()
         return end if self._deps.now() - since >= length else None
+
+    def _boot_lead(self) -> float:
+        """How far the boot clock is ahead: only it runs while the computer sleeps."""
+        if self._deps.boot is None:
+            return 0.0
+        # Read in this order, a delay between the two never looks like a sleep.
+        return self._deps.boot() - self._deps.now()
+
+    def _sleep_notices(self) -> tuple[Notice, ...]:
+        """The notice of a sleep since the last one counted, if there was one."""
+        lead = self._boot_lead()
+        slept = lead - self._boot_lead_s
+        if slept <= self._limits.sleep_tolerance_s:
+            return ()
+        self._boot_lead_s = lead
+        self._slept_s += slept
+        message = (
+            f"the computer slept for about {slept:.0f} s; audio from that time "
+            "may be missing"
+        )
+        return (Notice("dropout", self._seconds, message),)
+
+    def _check_sleep(self) -> None:
+        for notice in self._sleep_notices():
+            self._note(notice)
 
     def _check_space(self) -> End | None:
         """Check the free disk space, if that is due."""
@@ -523,7 +560,7 @@ class _Capture:
             checks = self._end_checks(end.reason in STOP_ENDS)
         except Exception as error:  # noqa: BLE001 - the take must still end
             end, checks = unexpected(error), ()
-        notices = self._final_notices(end, (*tail, *checks))
+        notices = self._final_notices(end, (*self._sleep_notices(), *tail, *checks))
         # Left as "recording" if unfinished, so that the next start recovers it.
         record = self._finished(end.reason) if finished else self._record
         for notice in notices:

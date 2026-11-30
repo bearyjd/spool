@@ -54,6 +54,8 @@ class Limits:
     # to be tuned from tests on the hardware.
     dropout_tolerance_ppm: float = 500.0  # how far the player's clock may drift
     dropout_jitter_s: float = 2.0  # how late audio may arrive
+    # The boot clock gaining more than this on the main clock means a sleep.
+    sleep_tolerance_s: float = 2.0
 
 
 def cap_seconds(tape_minutes: int | None) -> float:

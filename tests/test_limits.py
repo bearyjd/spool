@@ -50,6 +50,7 @@ def test_defaults():
         "target_high_db": -6.0,
         "dropout_tolerance_ppm": 500.0,
         "dropout_jitter_s": 2.0,
+        "sleep_tolerance_s": 2.0,
     }
 
 
