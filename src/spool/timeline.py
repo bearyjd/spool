@@ -129,7 +129,7 @@ def find_gaps(timeline: Timeline) -> tuple[Span, ...]:
 
 
 def programme_start(timeline: Timeline) -> int | None:
-    """First block of sustained programme: where side timing is counted from.
+    """First block of sustained programme: one reference for side timing.
 
     A short noise followed by quiet is passed over, even if real programme
     starts soon enough afterwards to share its window.

@@ -92,9 +92,11 @@ Temporary files and logs also stay in the library.
   start. Phase 1 relies on this check, not on `spool setup`.
 
 ### Calibration
-The owner plays a loud passage from the first side. Spool sets the input volume
-so peaks land between -9 and -6 dBFS with no full-scale samples (headroom for a
-louder second side), then asks for a rewind. Gain stays fixed for the take.
+The owner plays a loud passage from whichever side is loaded. Spool sets the
+input volume so peaks land between -9 and -6 dBFS with no full-scale samples
+(headroom for a louder passage elsewhere on the tape). No rewind follows: a take
+may start at any point of the tape, and the player loops through both sides. Gain
+stays fixed for the take.
 
 Audio may clip before the volume control, which a peak limit would not show.
 Phase 1 must find out where gain acts on this player and test for flat-topped
@@ -134,6 +136,10 @@ out; audio frames not arriving (not just a file that grows); a run of exact
 zeroes; disk running out; player disconnected; long silence; a likely repeat.
 Warnings are saved with the take and shown by `status`.
 
+If a segment holds noticeably less audio than the time it spans, allowing for
+delay and clock drift, Spool alerts once for that segment, flags the take
+"possible dropout" and goes on recording.
+
 A disconnect, a stream moved to another input, or a stall (frames stop arriving
 while the player is still present) closes the current segment and alerts. Spool
 then waits a limited time for the same, positively identified player. If it
@@ -141,20 +147,26 @@ delivers audio again, capture resumes into a new segment, the missing stretch is
 recorded and the take stays flagged. If not, the take ends as interrupted, with
 an alert. The phase 1 plan sets and tests the stall deadline and the wait.
 Running out of space ends the take as interrupted. A side is never stitched
-across a gap: the owner rewinds and records a new take. Earlier takes are kept
-and the owner picks one in review.
+across a gap: the owner records a new take. Earlier takes are kept and the owner
+picks one in review.
 
 ### Stopping
 - **Startup deadline:** if no audio arrives within 15 minutes, stop and alert.
   Waiting for play does not count against the capture cap.
-- **Capture cap,** from the first audio: the tape length on the card plus 15
-  minutes, or 135 minutes if unknown.
+- **Capture cap,** from the first audio: 1.5 times the tape length on the card
+  plus 15 minutes, or 195 minutes if unknown. A take may start anywhere on the
+  tape, so the cap leaves time for the side it started on to play whole.
 - **Silence (10 minutes) and repeats** only raise an alert suggesting a stop,
   until automatic stopping passes its phase 3 test. The repeat check compares the
   latest few minutes with the start (auto-reverse loops forever).
 - The stop reason is saved. A take ended by a cap, an unrecovered stall or
   disconnect, or an automatic rule is flagged "possibly truncated" until the
   owner reviews it.
+- A take whose audio held no programme (hiss only, for example) is flagged
+  "no programme", however it ended; its status and stop reason are unchanged.
+  Programme means what starts the capture cap as "first audio", except that
+  confirming play does not count. All segments count together. A take without
+  audio, or one recovered after a crash, is not judged.
 
 Stopping late is acceptable (extra audio is trimmed in review). Stopping early is
 not.
@@ -166,6 +178,7 @@ not.
   sides before the owner accepts.
 - Playback happens only when the owner asks. If the speakers are muted, ask
   before unmuting, and restore mute and volume afterwards.
+- A take may start mid-side. A side is taken from the pass that holds it whole.
 - Each accepted side is stored as a take and an exact sample range. A missing
   side is recorded as absent. A side may not cross a gap. Cuts are generous.
   Blank stretches inside a side are allowed.
@@ -255,8 +268,8 @@ from the private library.
   with about 0.6 s missing between them: import them as two segments with a gap.
 - Each side's FLAC matches its sample range exactly; subtitles stay in step on
   both sides of the join.
-- Hands-on time per tape is under 10 minutes including calibration, rewind and
-  review, excluding listening.
+- Hands-on time per tape is under 10 minutes including calibration and review,
+  excluding listening.
 
 **Phase 3**
 - Automatic stopping: the silence and repeat rules cause zero early stops across
