@@ -41,7 +41,15 @@ from spool.limits import BYTES_PER_FRAME, RATE, Limits
 from spool.monitor import Monitor
 from spool.notice import Notice
 from spool.repeat import RepeatDetector, RepeatParams
-from spool.take import Segment, TakeRecord, add_notice, finish, save_take, segment_name
+from spool.take import (
+    Segment,
+    TakeRecord,
+    add_notice,
+    finish,
+    load_take,
+    save_take,
+    segment_name,
+)
 from spool.wav import UnsyncedError, WavWriter
 
 DEFAULT_REPEAT = RepeatParams()
@@ -524,7 +532,7 @@ class _Capture:
         """Save once more a final record that could not be saved.
 
         It no longer says complete. If it cannot be saved now either, that is
-        alerted and raised, and the take stays on disk as last saved.
+        alerted, saying what the record on disk now reads, and raised.
         """
         logger.warning("the take record could not be saved: %s", error)
         kind = "disk_full" if is_disk_full(error) else "interrupted"
@@ -536,14 +544,30 @@ class _Capture:
         try:
             self._deps.save(self._take_dir, record)
         except Exception as again:
-            message = (
-                f"the take could not be saved ({again}); its audio is kept and "
-                "will be recovered at the next start"
-            )
+            message = f"the take could not be saved ({again}); {self._left_on_disk()}"
             self._announce((notice, Notice("interrupted", self._seconds, message)))
             raise
         self._announce((notice,))
         return record
+
+    def _left_on_disk(self) -> str:
+        """What can be said of a take whose final record could not be saved.
+
+        A save can fail after the new record is already in place.
+        """
+        try:
+            status = load_take(self._take_dir).status
+        except Exception as error:  # noqa: BLE001 - the save's error must be raised
+            logger.warning("the take record could not be read back: %s", error)
+            return (
+                "its audio is kept, but its record cannot be read; check `spool status`"
+            )
+        if status == "recording":
+            return "its audio is kept and will be recovered at the next start"
+        return (
+            f"its audio is kept, but the record on disk reads {status} and could "
+            "not be updated"
+        )
 
     def _announce(self, notices: tuple[Notice, ...]) -> None:
         """Send the notices of a take's end; nothing may stop it ending."""
@@ -605,6 +629,7 @@ def run_take(
     An unexpected exception ends the take for ``error``; it is logged, not raised.
     A KeyboardInterrupt or SystemExit is raised after the take is finished as
     ``terminated``. If the final record cannot be saved even on a second try,
-    that error is raised and the take stays on disk as last saved, for recovery.
+    that error is raised and the take stays on disk as last written; it is
+    recovered only if that record still says ``recording``.
     """
     return _Capture(take_dir, record, cap_s, deps, limits, repeat).run(identity)

@@ -21,6 +21,7 @@ from fakes import (
     zeros,
 )
 
+from spool import fsutil
 from spool.limits import BYTES_PER_FRAME, RATE, Limits
 from spool.reconcile import reconcile
 from spool.take import load_take, save_take
@@ -496,6 +497,70 @@ def test_persistent_save_failure_is_recovered_later(tmp_path, error):
     assert (recovered.status, recovered.stop_reason) == ("interrupted", "killed")
     assert recovered.segments[0].frames == frames(audio)
     assert audio_of(take_dir) == audio
+
+
+class SavesOnceThenNot:
+    """``save`` whose first final record lands but is reported as failed.
+
+    Nothing is written after that; ``then`` is done to the take's folder instead.
+    """
+
+    def __init__(self, then=lambda take_dir: None):
+        self.then, self.landed = then, False
+
+    def __call__(self, take_dir, record):
+        if record.status == "recording":
+            save_take(take_dir, record)
+            return
+        if not self.landed:
+            self.landed = True
+            save_take(take_dir, record)
+        else:
+            self.then(take_dir)
+        raise OSError(errno.EIO, "save failed")
+
+
+def failed_final_saves(tmp_path, **options):
+    """The last alert of a take whose final record cannot be saved, and its folder."""
+    notices = []
+    with pytest.raises(OSError, match="save failed|sync failed"):
+        run(tmp_path, [Audio(FIRST)], notify=notices.append, **options)
+    return notices[-1].message, tmp_path / "002" / "takes" / "01"
+
+
+def test_a_record_left_complete_is_not_said_to_be_recovered(tmp_path):
+    message, take_dir = failed_final_saves(tmp_path, save=SavesOnceThenNot())
+    assert load_take(take_dir).status == "complete"
+    assert "the record on disk reads complete and could not be updated" in message
+    assert "recovered" not in message and "audio is kept" in message
+
+
+def test_a_folder_sync_that_fails_after_the_replace_is_not_called_unfinished(
+    tmp_path, monkeypatch
+):
+    fsync_dir = fsutil.fsync_dir
+
+    def broken(path, *args):
+        record = path / "take.json"
+        if record.exists() and load_take(path).status != "recording":
+            raise OSError(errno.EIO, "sync failed")
+        fsync_dir(path, *args)
+
+    monkeypatch.setattr(fsutil, "fsync_dir", broken)
+    message, take_dir = failed_final_saves(tmp_path)
+    assert load_take(take_dir).status == "interrupted"
+    assert "the record on disk reads interrupted and could not be updated" in message
+    assert "recovered" not in message
+
+
+def test_a_record_that_cannot_be_read_back_points_to_status(tmp_path):
+    def damage(take_dir):
+        (take_dir / "take.json").write_text("not a record")
+
+    saves = SavesOnceThenNot(damage)
+    message, _ = failed_final_saves(tmp_path, save=saves)
+    assert "check `spool status`" in message and "save failed" in message
+    assert "recovered" not in message
 
 
 def alert_save(kind):

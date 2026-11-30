@@ -646,6 +646,50 @@ def test_a_take_that_cannot_be_saved_will_be_recovered(rig, monkeypatch):
     assert rig.events == ["awake", "released"]
 
 
+def saves_that_land_once_then_fail(monkeypatch, then=lambda path: None):
+    """The first final record is written but reported as failed; later ones are not.
+
+    ``then`` is done to the record's file at each later attempt.
+    """
+    write_json = take_module.write_json
+    landed = []
+
+    def failing(path, data, *args):
+        if data.get("status") in (None, "recording"):
+            write_json(path, data, *args)
+            return
+        if not landed:
+            landed.append(True)
+            write_json(path, data, *args)
+        else:
+            then(path)
+        raise OSError(errno.EIO, "the disk failed")
+
+    monkeypatch.setattr(take_module, "write_json", failing)
+
+
+def test_a_take_left_complete_on_disk_is_not_said_to_be_unfinished(rig, monkeypatch):
+    saves_that_land_once_then_fail(monkeypatch)
+    assert rig.record() == 2
+    said = rig.said()
+    assert rig.take().status == "complete"
+    assert "take 01 could not be saved" in said
+    assert "the record on disk reads complete and could not be updated" in said
+    assert "not finished" not in said and "recover" not in said
+    assert "spool status" in said and str(rig.tape / "takes" / "01") in said
+
+
+def test_an_unsaved_take_with_an_unreadable_record_points_to_status(
+    rig, monkeypatch
+):
+    saves_that_land_once_then_fail(monkeypatch, lambda path: path.write_text("{"))
+    assert rig.record() == 2
+    said = rig.said()
+    assert "take 01 could not be saved and its record cannot be read" in said
+    assert "not finished" not in said and "recover" not in said
+    assert "spool status" in said and str(rig.tape / "takes" / "01") in said
+
+
 def test_a_take_left_recording_is_said_to_be_recoverable(rig, monkeypatch):
     def unfinished(take_dir, record, *args):
         return record

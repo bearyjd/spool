@@ -37,7 +37,13 @@ from spool.preflight import PreflightError, preflight
 from spool.reconcile import recover_and_warn
 from spool.recorder import Deps, run_take
 from spool.settings import Settings
-from spool.take import TakeRecord, create_take_dir, next_take_number, save_take
+from spool.take import (
+    TakeRecord,
+    create_take_dir,
+    load_take,
+    next_take_number,
+    save_take,
+)
 from spool.terminal import (
     Cancelled,
     Keyboard,
@@ -420,13 +426,41 @@ def _capture(
         return None
 
 
+def _unfinished(take: _Take) -> str:
+    number = take.record.number
+    return (
+        f"take {number:02d} is not finished; its audio is kept in {take.folder}. "
+        "Run `spool status` to recover it."
+    )
+
+
+def _unsaved(take: _Take) -> str:
+    """What can be said of a take whose end could not be saved.
+
+    A save can fail after the new record is already in place.
+    """
+    number = take.record.number
+    try:
+        status = load_take(take.folder).status
+    except (OSError, ValueError) as error:
+        logger.warning("the take record could not be read back: %s", error)
+        return (
+            f"take {number:02d} could not be saved and its record cannot be read; "
+            f"its audio is kept in {take.folder}. Check `spool status`."
+        )
+    if status == "recording":
+        return _unfinished(take)
+    return (
+        f"take {number:02d} could not be saved; the record on disk reads {status} "
+        f"and could not be updated. Its audio is kept in {take.folder}. "
+        "Check `spool status`."
+    )
+
+
 def _summarise(session: _Session, take: _Take, record: TakeRecord | None) -> int:
     say, number = session.terminal.line, take.record.number
     if record is None or record.status == "recording":
-        say(
-            f"take {number:02d} is not finished; its audio is kept in {take.folder}. "
-            "Run `spool status` to recover it."
-        )
+        say(_unsaved(take) if record is None else _unfinished(take))
         return INTERRUPTED_EXIT
     length = _clock(sum(segment.frames for segment in record.segments) // RATE)
     say(f"take {number:02d}: {record.status} ({record.stop_reason}), {length}")
