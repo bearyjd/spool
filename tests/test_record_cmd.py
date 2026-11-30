@@ -4,6 +4,7 @@ import errno
 import logging
 import os
 import signal
+from dataclasses import replace
 
 import pytest
 from fakes import PLAYER
@@ -24,6 +25,8 @@ from spool.awake import AwakeError
 from spool.lock import RecordingLock, active_take
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+REPLUGGED = replace(PLAYER, instance="1/9")
+OTHER = replace(PLAYER, serial="SN0002")
 
 
 class Unexpected(Exception):
@@ -348,49 +351,111 @@ def test_override_is_saved_and_flagged(rig):
     assert record.gain_db == 3.0
 
 
-@pytest.mark.parametrize(
-    "error", [StreamLost("gone"), OSError("no mixer"), None], ids=["lost", "os", "nan"]
-)
-def test_override_with_an_unreadable_volume_leaves_the_mixer_alone(rig, error):
+def at_override(rig, action):
+    """Do ``action`` as the owner is asked to override; note the mixer calls made."""
+    before: list[int] = []
+
+    def act(prompt):
+        if "override" in prompt:
+            action()
+            before.append(len(rig.mixer.calls))
+
     rig.player.level_db = -40.0
     rig.answers = ["", "override"]
-    calls = []
-
-    def break_mixer(prompt):
-        if "override" in prompt:
-            rig.mixer.error = error
-            rig.mixer.offset_db = float("nan") if error is None else 0.0
-            calls.append(len(rig.mixer.calls))
-
-    rig.on_ask = break_mixer
-    assert rig.record() == 0
-    assert rig.take().gain_db is None
-    assert [call[0] for call in rig.mixer.calls[calls[0] :]] == ["get_db"]
+    rig.on_ask = act
+    return lambda: rig.mixer.calls[before[0] :]
 
 
-UNWATCHED = (
-    "warning: the input volume cannot be read; this take records with the volume "
-    "neither set nor watched"
-)
-
-
-@pytest.mark.parametrize(
-    "error", [StreamLost("gone"), OSError("no mixer"), None], ids=["lost", "os", "nan"]
-)
-def test_override_says_that_an_unreadable_volume_is_not_watched(rig, error):
-    rig.player.level_db = -40.0
-    rig.answers = ["", "override"]
-
-    def break_mixer(prompt):
-        if "override" in prompt:
-            rig.mixer.error = error
-            rig.mixer.offset_db = float("nan") if error is None else 0.0
-
-    rig.on_ask = break_mixer
-    assert rig.record() == 0
+def assert_nothing_recorded(rig, why):
+    assert rig.record() == 1
+    assert rig.takes() == [] and not (rig.tape / "logs").exists()
     said = rig.said()
-    assert said.count(UNWATCHED) == 1
-    assert said.index(UNWATCHED) < said.index("is recording")
+    assert "error: the input volume cannot be read" in said
+    assert why in said and "nothing was recorded" in said
+
+
+@pytest.mark.parametrize(
+    "error", [StreamLost("gone"), OSError("no mixer"), None], ids=["lost", "os", "nan"]
+)
+def test_override_with_an_unreadable_volume_records_nothing(rig, error):
+    def break_mixer():
+        rig.mixer.error = error
+        rig.mixer.offset_db = float("nan") if error is None else 0.0
+
+    calls = at_override(rig, break_mixer)
+    assert_nothing_recorded(rig, "its volume still cannot be read")
+    assert [call[0] for call in calls()] == ["get_db", "get_db"]
+
+
+def plug_in(rig, identity):
+    """Replace the attached player; the mixer refuses any instance but this one."""
+    rig.mixer.player = rig.player
+    rig.player.identity = identity
+
+
+def test_override_goes_on_with_the_same_player_plugged_in_again(rig, monkeypatch):
+    def replug():
+        plug_in(rig, REPLUGGED)
+        rig.mixer.db = 3.0
+
+    calls = at_override(rig, replug)
+    taken, run_take = [], record_cmd.run_take
+
+    def spy(*args):
+        taken.append(args[2])
+        return run_take(*args)
+
+    monkeypatch.setattr(record_cmd, "run_take", spy)
+    assert rig.record() == 0
+    record = rig.take()
+    assert record.gain_db == 3.0 and "calibration_override" in record.flags
+    assert taken == [REPLUGGED]
+    assert calls()[:2] == [("get_db", PLAYER), ("get_db", REPLUGGED)]
+    assert {call[1] for call in calls()[1:]} == {REPLUGGED}
+
+
+def test_override_with_a_readable_volume_does_not_look_for_the_player_again(rig):
+    def fail():
+        raise AssertionError("the player was looked for again")
+
+    calls = at_override(rig, lambda: setattr(rig.player, "find", fail))
+    assert rig.record() == 0
+    assert [call[0] for call in calls()[:2]] == ["get_db", "set_db"]
+
+
+def test_override_never_touches_another_player(rig):
+    calls = at_override(rig, lambda: plug_in(rig, OTHER))
+    assert_nothing_recorded(rig, "a different player was found")
+    assert calls() == [("get_db", PLAYER)]
+
+
+def look_fails(rig, error):
+    """The volume cannot be read, and looking for the player gives ``error``."""
+
+    def find():
+        if error is not None:
+            raise error
+
+    def lose():
+        rig.mixer.error = StreamLost("gone")
+        rig.player.find = find
+
+    return at_override(rig, lose)
+
+
+def test_override_records_nothing_if_the_player_is_absent(rig):
+    calls = look_fails(rig, None)
+    assert_nothing_recorded(rig, "the player was not found")
+    assert [call[0] for call in calls()] == ["get_db"]
+
+
+@pytest.mark.parametrize(
+    "error", [StreamLost("no list"), OSError("no list")], ids=["lost", "os"]
+)
+def test_override_records_nothing_if_the_player_cannot_be_looked_for(rig, error):
+    calls = look_fails(rig, error)
+    assert_nothing_recorded(rig, "the player could not be looked for: no list")
+    assert [call[0] for call in calls()] == ["get_db"]
 
 
 def test_override_with_a_readable_volume_gives_no_volume_warning(rig):

@@ -343,6 +343,33 @@ def _calibrate(session: _Session, identity: Identity) -> _Level:
     return _override(session, stream.identity, result)
 
 
+def _unreadable(reason: str) -> Refused:
+    return Refused(f"the input volume cannot be read: {reason}; nothing was recorded")
+
+
+def _override_volume(session: _Session, identity: Identity) -> tuple[Identity, float]:
+    """The player as it is attached now, and its input volume; refuses without one.
+
+    A volume that cannot be read may mean the player was plugged in again, so it
+    is looked for once more.
+    """
+    gain_db = _volume(session.mixer, identity)
+    if gain_db is not None:
+        return identity, gain_db
+    try:
+        current = session.player.find()
+    except (SourceError, OSError) as error:
+        raise _unreadable(f"the player could not be looked for: {error}") from error
+    if current is None:
+        raise _unreadable("the player was not found")
+    if not current.same_player(identity):
+        raise _unreadable("a different player was found")
+    gain_db = _volume(session.mixer, current)
+    if gain_db is None:
+        raise _unreadable("the player was found but its volume still cannot be read")
+    return current, gain_db
+
+
 def _override(
     session: _Session, identity: Identity, result: CalibrationResult
 ) -> _Level:
@@ -354,12 +381,7 @@ def _override(
     if answer.strip() != OVERRIDE:
         raise Refused("calibration failed; nothing was recorded")
     # Not the result's volume: that may never have been read, or be out of date.
-    gain_db = _volume(session.mixer, identity)
-    if gain_db is None:
-        session.terminal.line(
-            "warning: the input volume cannot be read; this take records with the "
-            "volume neither set nor watched"
-        )
+    identity, gain_db = _override_volume(session, identity)
     return _Level(identity, gain_db, result, overridden=True)
 
 
