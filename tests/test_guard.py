@@ -222,7 +222,7 @@ def test_a_wrapped_stand_in_inside_the_test_folder_is_let_through(tmp_path):
 
 def test_a_hash_inside_a_word_does_not_hide_the_rest_of_a_command():
     with blocked():
-        subprocess.run(f"true a#b; {NOWHERE}/arecord", shell=True, check=False)
+        subprocess.run(f"true a#b; {NOWHERE}/arecord -d 1", shell=True, check=False)
 
 
 @pytest.mark.parametrize("name", EXEC_CALLS)

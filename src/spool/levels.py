@@ -4,8 +4,9 @@ Levels are in dBFS. Integer samples are 16-bit; floating-point samples are
 fractions of full scale.
 """
 
+from bisect import bisect_left, bisect_right
+
 import numpy as np
-from scipy.ndimage import maximum_filter1d, minimum_filter1d
 from scipy.signal import butter, sosfilt, sosfilt_zi
 
 from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE, Limits
@@ -92,39 +93,136 @@ def _loud_flat_runs(
     return starts[kept], ends[kept], values[kept]
 
 
-def _channel_flat_end(samples: np.ndarray, limits: Limits) -> int:
+class _Lows:
+    """The values that nothing since has gone below, in the order they came.
+
+    Audio is added a stretch at a time, and a flat run is a stretch of one value.
+    A stretch stays while all later ones are as high or higher, so ``at`` and
+    ``values`` both rise. Given samples negated, it keeps the highs instead.
+    """
+
+    def __init__(self, size: int) -> None:
+        self._size = size  # the most runs that are ever asked for
+        self.at: list[int] = []  # where each stretch starts
+        self.values: list[int] = []  # its lowest sample
+        # Newest first: where the latest runs at that same value start.
+        self._runs: list[tuple[int, ...]] = []
+        # [n - 1]: where the latest n runs at one value start, here or further
+        # back, taking the value for which that is latest; -1 if there is none.
+        self._latest: list[tuple[int, ...]] = []
+
+    def add(self, at: int, value: int, is_run: bool) -> None:
+        while self.values and self.values[-1] > value:
+            for stack in (self.at, self.values, self._runs, self._latest):
+                stack.pop()
+        same = bool(self.values) and self.values[-1] == value
+        runs = self._runs[-1] if same else ()
+        if is_run:
+            runs = (at, *runs[: self._size - 1])
+        below = self._latest[-1] if self._latest else (-1,) * self._size
+        self.at.append(at)
+        self.values.append(value)
+        self._runs.append(runs)
+        self._latest.append((*runs, *below[len(runs) :]))
+
+    def own_runs_start(self, count: int) -> int:
+        """Where the latest ``count`` runs at the newest value start, or -1."""
+        runs = self._runs[-1]
+        return runs[count - 1] if len(runs) >= count else -1
+
+    def runs_start(self, count: int, ceiling: int) -> int:
+        """The latest start of ``count`` runs at one value up to ``ceiling``, or -1."""
+        index = bisect_right(self.values, ceiling) - 1
+        return self._latest[index][count - 1] if index >= 0 else -1
+
+    def lowest_since(self, at: int) -> int:
+        """The lowest sample from the run that starts at ``at`` onwards."""
+        return self.values[bisect_left(self.at, at)]
+
+    def last_below(self, value: int) -> int:
+        """Where the latest stretch with a sample below ``value`` starts, or -1."""
+        index = bisect_left(self.values, value) - 1
+        return self.at[index] if index >= 0 else -1
+
+
+def _ends_a_group(same: _Lows, other: _Lows, limits: Limits) -> bool:
+    """Whether the newest run is the last of a group, at the extreme ``same`` keeps.
+
+    ``other`` keeps the opposite extreme. The group is the latest ``mine`` runs at
+    the newest run's value, and the rest at one value at the other extreme. Taking
+    the latest makes the span as short as it can be, which hides the fewest runs.
+    """
+    start, value = same.at[-1], same.values[-1]
+    beyond = same.last_below(value)  # no group may reach back to this
+    for mine in range(1, limits.flat_runs + 1):
+        first = same.own_runs_start(mine)
+        if first < 0:
+            return False
+        if theirs := limits.flat_runs - mine:
+            # Below -value: the newest run itself is not at the other extreme.
+            ceiling = min(other.lowest_since(first), -value - 1)
+            second = other.runs_start(theirs, ceiling)
+            if second <= beyond:
+                continue
+            first = min(first, second)
+        if start - first <= round(limits.flat_window_s * RATE):
+            return True
+    return False
+
+
+def _between(samples: np.ndarray, starts: np.ndarray, ends: np.ndarray) -> list:
+    """The ``(start, lowest, highest)`` of what lies before each run but the first.
+
+    It is None where a run follows straight on the one before.
+    """
+    bounds = np.column_stack((ends[:-1], starts[1:])).ravel()
+    lows = np.minimum.reduceat(samples, bounds)[::2].tolist()
+    highs = np.maximum.reduceat(samples, bounds)[::2].tolist()
+    gaps = zip(ends[:-1].tolist(), starts[1:].tolist(), lows, highs, strict=True)
+    return [None, *((a, low, high) if a < b else None for a, b, low, high in gaps)]
+
+
+def _channel_flat_end(samples: np.ndarray, limits: Limits, cut: bool) -> int:
     starts, ends, values = _loud_flat_runs(samples, limits)
+    if cut:  # a run at the very start may have begun at any time before it
+        starts, ends, values = (part[starts > 0] for part in (starts, ends, values))
     if len(starts) < limits.flat_runs:
         return 0
-    size = round(limits.flat_window_s * RATE) + limits.flat_run
-    done = starts + limits.flat_run - 1  # the sample that makes each long enough
-    # The extremes of the window that closes on each sample.
-    closing = {"size": size, "origin": (size - 1) // 2, "mode": "nearest"}
-    highest = maximum_filter1d(samples, **closing)[done]
-    lowest = minimum_filter1d(samples, **closing)[done]
-    # Newest first: the first run found to complete a group is the last that does.
-    for last in np.flatnonzero((values == highest) | (values == lowest))[::-1]:
-        seen = values[: last + 1]
-        inside = ends[: last + 1] > done[last] - size + limits.flat_run
-        at_extreme = (seen == highest[last]) | (seen == lowest[last])
-        if np.count_nonzero(inside & at_extreme) >= limits.flat_runs:
-            return int(ends[last])
-    return 0
+    lows, highs = _Lows(limits.flat_runs), _Lows(limits.flat_runs)
+    found = 0
+    for gap, start, end, value in zip(
+        _between(samples, starts, ends),
+        starts.tolist(),
+        ends.tolist(),
+        values.tolist(),
+        strict=True,
+    ):
+        if gap:
+            lows.add(gap[0], gap[1], False)
+            highs.add(gap[0], -gap[2], False)
+        lows.add(start, value, True)
+        highs.add(start, -value, True)
+        if _ends_a_group(highs, lows, limits) or _ends_a_group(lows, highs, limits):
+            found = end
+    return found
 
 
-def flat_top_end(frames: np.ndarray, limits: Limits = DEFAULT_LIMITS) -> int:
+def flat_top_end(
+    frames: np.ndarray, limits: Limits = DEFAULT_LIMITS, *, cut: bool = False
+) -> int:
     """Where the last flat-topped stretch in ``frames`` ends; 0 if there is none.
 
     That is ``flat_runs`` stretches of ``flat_run`` identical samples, starting
     within ``flat_window_s`` of each other, each at the highest or lowest value
-    its channel holds in the window that closes as the last of them has become
-    long enough. A louder sample after that, or further back, hides nothing.
-    Pass at most ``flat_history_frames``: the history only joins up the blocks.
+    its channel holds from the start of the first to the end of the last. A
+    louder sample before or after that span hides nothing. ``cut`` says that
+    earlier audio was dropped from ``frames``, so a run at their start began at
+    an unknown time and is not counted.
     """
     if not len(frames):
         return 0
     return max(
-        _channel_flat_end(frames[:, channel], limits)
+        _channel_flat_end(frames[:, channel], limits, cut)
         for channel in range(frames.shape[1])
     )
 
@@ -138,17 +236,9 @@ def flat_history_frames(limits: Limits) -> int:
     return round((limits.flat_window_s + limits.block_s) * RATE) + limits.flat_run
 
 
-def _windows(frames: np.ndarray, limits: Limits) -> list[np.ndarray]:
-    """Overlapping windows covering ``frames``, one block apart and to its end."""
-    size = flat_history_frames(limits)
-    last = max(len(frames) - size, 0)
-    starts = {*range(0, last + 1, round(limits.block_s * RATE)), last}
-    return [frames[start : start + size] for start in sorted(starts)]
-
-
 def flat_topped(frames: np.ndarray, limits: Limits = DEFAULT_LIMITS) -> bool:
     """Whether either channel is clipped flat, possibly below full scale.
 
-    Audio of any length is checked a window at a time; see ``flat_top_end``.
+    ``frames`` may be of any length; see ``flat_top_end`` for what counts.
     """
-    return any(flat_top_end(window, limits) for window in _windows(frames, limits))
+    return flat_top_end(frames, limits) > 0

@@ -89,7 +89,11 @@ def test_runs_as_a_module_without_modifying_the_input(capture):
 
     done = subprocess.run(
         [sys.executable, "-m", "spool.sides", str(capture), "--json"],
-        env={"PYTHONPATH": str(SOURCE), "PATH": os.environ["PATH"]},
+        env={
+            "HOME": os.environ["HOME"],
+            "PYTHONPATH": str(SOURCE),
+            "PATH": os.environ["PATH"],
+        },
         capture_output=True,
         text=True,
         check=False,

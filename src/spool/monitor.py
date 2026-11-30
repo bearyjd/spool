@@ -152,7 +152,8 @@ class Monitor:
         limits = self._limits
         size = flat_history_frames(limits)
         self._history = np.concatenate((self._history, block))[-size:]
-        end = flat_top_end(self._history, limits)
+        cut = self._frames_done > len(self._history)
+        end = flat_top_end(self._history, limits, cut=cut)
         flat_end = self._frames_done - len(self._history) + end if end else 0
         # A flat top counts once: it stays in the history after it has passed.
         clipped = has_full_scale(block) or flat_end > self._flat_end

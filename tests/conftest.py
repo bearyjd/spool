@@ -5,11 +5,15 @@ and ``run``/``check_output`` are all covered. Stand-ins inside the test's temp
 folder may run, and so may ffmpeg when it names no device format. Every word given
 to a shell or another wrapper counts as a program it might run. The calls that
 start a program without ``Popen`` are refused altogether.
+
+Isolation: every test gets an empty ``HOME`` and none of the owner's settings, and
+no test or child process may have its default library under the real home.
 """
 
 import inspect
 import itertools
 import os
+import pwd
 import shlex
 import shutil
 import signal
@@ -20,7 +24,11 @@ from pathlib import Path
 
 import pytest
 
+from spool.settings import DEFAULT_LIBRARY, LIBRARY_VARIABLE
+
 DEADLINE_S = 10
+# Taken from the environment by settings.py, or likely to be (XDG).
+SETTINGS_VARIABLES = (LIBRARY_VARIABLE, "XDG_CONFIG_HOME")
 FFMPEG = "ffmpeg"
 BLOCKED_PROGRAMS = frozenset(
     {
@@ -45,6 +53,44 @@ WRAPPERS = frozenset(
         "distrobox-host-exec",
     }
 )
+
+
+def _real_homes() -> frozenset[Path]:
+    """The owner's home as the tests start, by every name it goes by."""
+    homes = (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir))
+    return frozenset(path for home in homes for path in (home, home.resolve()))
+
+
+REAL_HOMES = _real_homes()
+
+
+def _in_real_home(path: Path) -> bool:
+    return any(path.is_relative_to(home) for home in REAL_HOMES)
+
+
+def _follow(path: Path) -> Path:
+    """Where ``path`` leads, looking no further once that is in a real home."""
+    if not _in_real_home(path) and path.is_symlink():
+        path = path.parent / path.readlink()
+    return path if _in_real_home(path) else path.resolve()
+
+
+def _refuse_real_library(env: Mapping) -> None:
+    """Fail the test if ``env`` puts the default library under a real home.
+
+    Each step down from ``HOME`` is compared by name before the filesystem is
+    asked where it leads, so the owner's library is not looked at.
+    """
+    home = env.get("HOME")
+    if home is not None:  # without it, "~" is the password database's home
+        reached = Path(os.fsdecode(home)).absolute()
+        for part in ("", *Path(DEFAULT_LIBRARY).parts[1:]):  # the parts below "~"
+            reached = _follow(reached / part)
+            if _in_real_home(reached):
+                break
+        else:
+            return
+    pytest.fail(f"blocked: HOME={home!r} puts the library under the real home")
 
 
 def _words(args: object) -> list[str]:
@@ -130,6 +176,15 @@ def _refuse(name: str, original: Callable, checked: threading.local) -> Callable
 
 
 @pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path_factory):
+    """Give each test, and the processes it starts, an empty home of its own."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    for name in SETTINGS_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    _refuse_real_library(os.environ)
+
+
+@pytest.fixture(autouse=True)
 def forbid_real_programs(monkeypatch, tmp_path):
     original = subprocess.Popen.__init__
     signature = inspect.signature(original)
@@ -137,7 +192,10 @@ def forbid_real_programs(monkeypatch, tmp_path):
     checked = threading.local()
 
     def guarded(self, *args, **kwargs):
-        _check(signature.bind(self, *args, **kwargs).arguments, allowed)
+        call = signature.bind(self, *args, **kwargs).arguments
+        _check(call, allowed)
+        env = call.get("env")
+        _refuse_real_library(os.environ if env is None else env)
         checked.popen = True
         try:
             original(self, *args, **kwargs)
