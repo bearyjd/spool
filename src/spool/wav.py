@@ -29,7 +29,8 @@ MAX_DATA_BYTES = (0xFFFFFFFF - RIFF_OVERHEAD) // BYTES_PER_FRAME * BYTES_PER_FRA
 
 RIFF_HEADER_BYTES = 12
 CHUNK_HEADER = struct.Struct("<4sI")
-BYTE_RATE_OFFSET = 8  # within the "fmt " chunk
+RATE_FIELDS = struct.Struct("<IIH")  # sample rate, byte rate, block align
+RATE_FIELDS_OFFSET = 4  # within the "fmt " chunk
 PRINTABLE = range(0x20, 0x7F)
 TAG_BLOCK_BYTES = 128  # an ID3v1 tag, which comes last in a file
 TAG_MARK = b"TAG"
@@ -98,7 +99,22 @@ def _only_chunks_follow(
     return True
 
 
-def _inspect(file: BinaryIO, length: int) -> HeaderProblem | None:
+def _byte_rate(file: BinaryIO, body: int) -> int:
+    """The byte rate the "fmt " chunk at ``body`` gives, or 0 if it gives none.
+
+    A byte rate left at 0 is derived from the sample rate and the block align.
+    """
+    file.seek(body + RATE_FIELDS_OFFSET)
+    fields = file.read(RATE_FIELDS.size)
+    if len(fields) < RATE_FIELDS.size:
+        return 0
+    sample_rate, byte_rate, block_align = RATE_FIELDS.unpack(fields)
+    return byte_rate or sample_rate * block_align
+
+
+def _inspect(
+    file: BinaryIO, length: int, unstated_byte_rate: int
+) -> HeaderProblem | None:
     header = file.read(RIFF_HEADER_BYTES)
     if header[:4] != b"RIFF" or header[8:] != b"WAVE":
         return None
@@ -107,9 +123,9 @@ def _inspect(file: BinaryIO, length: int) -> HeaderProblem | None:
         name, size = chunk
         body = position + CHUNK_HEADER.size
         if name == b"fmt ":
-            file.seek(body + BYTE_RATE_OFFSET)
-            byte_rate = int.from_bytes(file.read(4), "little")
+            byte_rate = _byte_rate(file, body)
         elif name == b"data":
+            byte_rate = byte_rate or unstated_byte_rate
             if byte_rate == 0:
                 return None
             claimed, held = size / byte_rate, (length - body) / byte_rate
@@ -124,23 +140,27 @@ def _inspect(file: BinaryIO, length: int) -> HeaderProblem | None:
     return None
 
 
-def find_header_problem(path: Path) -> HeaderProblem | None:
+def find_header_problem(
+    path: Path, unstated_byte_rate: int = 0
+) -> HeaderProblem | None:
     """Describe how a header's audio length disagrees with the file.
 
-    Returns None for a sound header, and for anything this cannot parse: ffmpeg
-    reports those itself. Raises OSError if the file cannot be read.
+    A header whose byte rate is neither stated nor derivable is checked only if
+    ``unstated_byte_rate`` gives one. Returns None for a sound header, and for
+    anything this cannot check. Raises OSError if the file cannot be read.
     """
     with path.open("rb") as file:
-        return _inspect(file, os.fstat(file.fileno()).st_size)
+        return _inspect(file, os.fstat(file.fileno()).st_size, unstated_byte_rate)
 
 
-def find_stale_header(path: Path) -> StaleHeader | None:
+def find_stale_header(path: Path, unstated_byte_rate: int = 0) -> StaleHeader | None:
     """Describe a header that claims less audio than the file goes on to hold.
 
     Returns None otherwise, including for a header that claims too much: that one
-    hides nothing from readers. Raises OSError if the file cannot be read.
+    hides nothing from readers. ``unstated_byte_rate`` is as for
+    ``find_header_problem``. Raises OSError if the file cannot be read.
     """
-    problem = find_header_problem(path)
+    problem = find_header_problem(path, unstated_byte_rate)
     return problem if isinstance(problem, StaleHeader) else None
 
 

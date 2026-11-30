@@ -51,6 +51,9 @@ may follow padding. A longer run of zeros could be silent audio, so it counts as
 unaccounted. A header claiming no audio was never finished, so neither padding
 nor a tag is allowed for it.
 
+If the header states no byte rate, the check derives it from the sample rate
+times the block align.
+
 If the header claims more than the file
 holds, what is there is analysed and a warning gives both lengths and says the
 capture may be cut off or unfinalised, so a partial analysis is not presented as
@@ -156,6 +159,12 @@ quiet is preferred to lost audio.
 - In a capture starting mid-side, a false gap about a whole number of sides after
   the programme start can still earn points.
 - The header check covers ordinary RIFF WAV. RF64 files are left to ffmpeg.
+- The side detector does not check a header whose byte rate is zero and cannot
+  be derived. With the byte rate and block align both zero and a stale length
+  above zero, the ffmpeg tried here analysed only the claimed audio and gave no
+  warning. `spool import` checks such a file at the rate of the layout it
+  accepts, so it still refuses one with unaccounted bytes after the claimed
+  audio.
 - A stale header whose unclaimed part passes for chunks, padding, a tag or spare
   bytes is taken as sound, and that part is not analysed.
 - Damaged trailing data can be analysed as audio, and so produce a candidate. It

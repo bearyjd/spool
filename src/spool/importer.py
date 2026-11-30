@@ -117,7 +117,9 @@ def _told_apart(first: float, second: float) -> tuple[str, str]:
 
 
 def _checked_frames(path: Path) -> int:
-    stale = find_stale_header(path)
+    # wave reads a file whose header gives no byte rate, so check that one too,
+    # at the rate of the only layout accepted.
+    stale = find_stale_header(path, RATE * BYTES_PER_FRAME)
     if stale is not None:
         declared, held = _told_apart(stale.claimed_seconds, stale.held_seconds)
         raise ImportRefused(

@@ -8,7 +8,12 @@ from synth import programme, quiet, write_wav
 
 from spool.envelope import UnreadableAudioError, iter_blocks
 from spool.sides import detect_sides, main
-from spool.wav import OverclaimingHeader, find_header_problem, find_stale_header
+from spool.wav import (
+    OverclaimingHeader,
+    StaleHeader,
+    find_header_problem,
+    find_stale_header,
+)
 
 RATE = 8000
 BYTES_PER_SECOND = RATE * 4
@@ -168,5 +173,74 @@ def test_odd_sized_audio_without_its_pad_byte_is_sound(tmp_path):
     data = b"data" + struct.pack("<I", 3) + b"\x80" * 3
     content = b"WAVE" + chunk(b"fmt ", fmt) + data
     path.write_bytes(b"RIFF" + struct.pack("<I", len(content)) + content)
+
+    assert find_header_problem(path) is None
+
+
+# Where the fields are in a header the wave module writes, and how long each is.
+SAMPLE_RATE_FIELD = (24, 4)
+BYTE_RATE_FIELD = (28, 4)
+BLOCK_ALIGN_FIELD = (32, 2)
+
+
+def zero_fields(path, *fields):
+    """Overwrite header fields with zeros."""
+    content = bytearray(path.read_bytes())
+    for offset, size in fields:
+        content[offset : offset + size] = bytes(size)
+    path.write_bytes(bytes(content))
+    return path
+
+
+@pytest.mark.parametrize("claimed_seconds", [0, 52])
+def test_stale_header_with_no_byte_rate_is_warned_about(
+    tmp_path, capsys, claimed_seconds
+):
+    path = write_wav(tmp_path / "a.wav", [programme(40), quiet(8), programme(42)])
+    claim_data_size(path, claimed_seconds * BYTES_PER_SECOND)
+    zero_fields(path, BYTE_RATE_FIELD)
+    unclaimed = (90 - claimed_seconds) * BYTES_PER_SECOND
+
+    assert find_stale_header(path) == StaleHeader(claimed_seconds, 90, unclaimed)
+    payload = report(capsys, path)
+
+    assert payload["analysed_seconds"] == 90
+    assert len(payload["candidates"]) == 1
+    assert payload["warnings"] == [
+        (
+            f"the WAV header claims {claimed_seconds:.2f} s of audio; {unclaimed} "
+            "bytes after the claimed audio are not whole chunks; analysed as audio "
+            "and may not be audio"
+        )
+    ]
+
+
+def test_over_claiming_header_with_no_byte_rate_is_found(tmp_path):
+    path = cut_to(write_wav(tmp_path / "a.wav", [programme(5)]), 2)
+    zero_fields(path, BYTE_RATE_FIELD)
+
+    assert find_header_problem(path) == OverclaimingHeader(5.0, 2.0)
+
+
+def test_whole_file_with_no_byte_rate_is_sound(tmp_path, capsys):
+    path = write_wav(tmp_path / "a.wav", [programme(40), quiet(10)])
+    zero_fields(path, BYTE_RATE_FIELD)
+
+    payload = report(capsys, path)
+
+    assert find_header_problem(path) is None
+    assert payload["analysed_seconds"] == 50
+    assert payload["warnings"] == []
+
+
+@pytest.mark.parametrize(
+    "other", [BLOCK_ALIGN_FIELD, SAMPLE_RATE_FIELD], ids=["block-align", "sample-rate"]
+)
+def test_a_byte_rate_that_cannot_be_derived_leaves_the_header_unchecked(
+    tmp_path, other
+):
+    path = write_wav(tmp_path / "a.wav", [programme(5)])
+    claim_data_size(path, 2 * BYTES_PER_SECOND)
+    zero_fields(path, BYTE_RATE_FIELD, other)
 
     assert find_header_problem(path) is None
