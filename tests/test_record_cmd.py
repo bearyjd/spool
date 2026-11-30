@@ -240,6 +240,40 @@ def test_too_little_disk_for_the_longest_take_is_refused(rig):
     assert "not enough disk space" in rig.said() and rig.takes() == []
 
 
+def short_of_space_at(short):
+    """``free_bytes`` with no room on the filesystem of the folder ``short``."""
+    return lambda path: 0 if path.resolve() == short.resolve() else 2**40
+
+
+def test_the_space_checked_is_that_of_a_linked_takes_folder(rig, tmp_path):
+    elsewhere = tmp_path / "other-disk"
+    elsewhere.mkdir()
+    (rig.tape / "takes").rmdir()
+    (rig.tape / "takes").symlink_to(elsewhere)
+    assert rig.record(free_bytes=short_of_space_at(elsewhere)) == 1
+    assert "not enough disk space" in rig.said() and list(elsewhere.iterdir()) == []
+    assert rig.mixer.calls == []
+
+
+def test_the_space_checked_is_that_of_a_linked_tape_without_takes(rig, tmp_path):
+    elsewhere = tmp_path / "other-disk"
+    (rig.tape / "takes").rmdir()
+    rig.tape.rename(elsewhere)
+    rig.tape.symlink_to(elsewhere)
+    assert rig.record(free_bytes=short_of_space_at(elsewhere)) == 1
+    assert "not enough disk space" in rig.said()
+    assert not (elsewhere / "takes").exists()
+
+
+def test_a_full_library_does_not_refuse_a_take_written_elsewhere(rig, tmp_path):
+    elsewhere = tmp_path / "other-disk"
+    elsewhere.mkdir()
+    (rig.tape / "takes").rmdir()
+    (rig.tape / "takes").symlink_to(elsewhere)
+    assert rig.record(free_bytes=short_of_space_at(rig.library)) == 0
+    assert rig.take().status == "complete"
+
+
 @pytest.mark.parametrize("number", ["003", "2"])
 def test_unknown_tape_is_refused(rig, number):
     assert rig.record(number) == 1

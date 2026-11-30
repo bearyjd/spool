@@ -30,7 +30,7 @@ class PreflightError(Exception):
 def preflight(
     player: Player,
     free_bytes: Callable[[Path], int],
-    library: Path,
+    destination: Path,
     cap_s: float,
     required: Sequence[str],
     limits: Limits,
@@ -41,11 +41,12 @@ def preflight(
 ) -> Identity:
     """The player to record from, or PreflightError with every problem found.
 
-    ``host_required`` names the programs needed on the host of a container.
+    The disk space is checked where ``destination``, a folder the take is to be
+    written in or under, is. ``host_required`` names the programs needed on the host of a container.
     """
     problems = _check_programs(required, host_required, which, run)
     identity, player_problem = _check_player(player, limits, now)
-    disk_problem = _check_disk(free_bytes, library, cap_s, limits)
+    disk_problem = _check_disk(free_bytes, destination, cap_s, limits)
     problems += [found for found in (player_problem, disk_problem) if found]
     if problems:
         raise PreflightError(problems)
@@ -129,18 +130,18 @@ def _delivers(
 
 
 def _check_disk(
-    free_bytes: Callable[[Path], int], library: Path, cap_s: float, limits: Limits
+    free_bytes: Callable[[Path], int], destination: Path, cap_s: float, limits: Limits
 ) -> str | None:
     """Room for the longest take, waiting for play included, and a margin."""
     frames = math.ceil((limits.startup_s + cap_s) * RATE)
     needed = frames * BYTES_PER_FRAME + limits.disk_margin_bytes
     try:
-        free = free_bytes(library)
+        free = free_bytes(destination)
     except OSError as error:
-        return f"the free space in {library} could not be checked: {error}"
+        return f"the free space in {destination} could not be checked: {error}"
     if free >= needed:
         return None
     return (
-        f"not enough disk space in {library}: "
+        f"not enough disk space in {destination}: "
         f"{math.ceil(needed / MIB)} MiB needed, {free // MIB} MiB free"
     )

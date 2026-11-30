@@ -38,6 +38,7 @@ from spool.reconcile import recover_and_warn
 from spool.recorder import Deps, run_take
 from spool.settings import Settings
 from spool.take import (
+    TAKES_FOLDER,
     TakeRecord,
     create_take_dir,
     load_take,
@@ -224,7 +225,16 @@ def _tape_folder(library: Path, number: str) -> Path:
     return folder
 
 
-def _preflight(session: _Session, cap_s: float) -> Identity:
+def _destination(tape: Path) -> Path:
+    """The folder whose filesystem a new take of the tape will be written to.
+
+    Either may be a link to another filesystem than the library's.
+    """
+    takes = tape / TAKES_FOLDER
+    return takes if takes.is_dir() else tape
+
+
+def _preflight(session: _Session, tape: Path, cap_s: float) -> Identity:
     io, contained = session.io, session.io.in_container
     required = (
         *session.programs,
@@ -235,7 +245,7 @@ def _preflight(session: _Session, cap_s: float) -> Identity:
     identity = preflight(
         session.player,
         io.free_bytes,
-        session.library,
+        _destination(tape),
         cap_s,
         tuple(dict.fromkeys(required)),
         session.limits,
@@ -478,7 +488,7 @@ def _record_tape(session: _Session, number: str) -> int:
     # The lock is held until the take is saved; the summary comes after.
     with RecordingLock.acquire(session.library) as lock, session.io.keep_awake():
         session.stop.check()
-        level = _calibrate(session, _preflight(session, cap_s))
+        level = _calibrate(session, _preflight(session, folder, cap_s))
         take = _create_take(session, lock, folder, number, level)
         record = _capture(session, take, level.identity, cap_s)
     return _summarise(session, take, record)
