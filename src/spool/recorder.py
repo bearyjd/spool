@@ -280,7 +280,6 @@ class _Capture:
         )
         if found is None:
             return self._gave_up(fault.reason, refusals[-1])
-        self._check_sleep()  # before the new segment and its gap
         self._resume(*found, overruns[-1])
         return None
 
@@ -307,6 +306,9 @@ class _Capture:
         read_at = self._deps.now()
         self._stream = stream
         self._adopt(overruns)
+        # Before the new segment and its gap, and only once the stream is held,
+        # so that it is closed if the note cannot be saved.
+        self._check_sleep()
         message = "the player is back; recording goes on in a new segment"
         self._note(Notice("resumed", self._seconds, message))
         self._take_in(chunk, read_at)
@@ -555,6 +557,14 @@ class _Capture:
             logger.exception("the end of the audio could not be checked")
             return ()
 
+    def _last_sleep(self) -> tuple[Notice, ...]:
+        """The notice of a sleep not yet counted when capture ended."""
+        try:
+            return self._sleep_notices()
+        except Exception:  # whatever it is, it must not change how the take ended
+            logger.exception("the sleep of the computer could not be measured")
+            return ()
+
     def _final_notices(
         self, end: End, checks: tuple[Notice, ...]
     ) -> tuple[Notice, ...]:
@@ -575,7 +585,7 @@ class _Capture:
             checks = self._end_checks(end.reason in STOP_ENDS)
         except Exception as error:  # noqa: BLE001 - the take must still end
             end, checks = unexpected(error), ()
-        notices = self._final_notices(end, (*self._sleep_notices(), *tail, *checks))
+        notices = self._final_notices(end, (*self._last_sleep(), *tail, *checks))
         # Left as "recording" if unfinished, so that the next start recovers it.
         record = self._finished(end.reason) if finished else self._record
         for notice in notices:

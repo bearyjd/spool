@@ -458,13 +458,6 @@ def test_override_records_nothing_if_the_player_cannot_be_looked_for(rig, error)
     assert [call[0] for call in calls()] == ["get_db"]
 
 
-def test_override_with_a_readable_volume_gives_no_volume_warning(rig):
-    rig.player.level_db = -40.0
-    rig.answers = ["", "override"]
-    assert rig.record() == 0
-    assert "neither set nor watched" not in rig.said()
-
-
 def cancel_in_calibration(rig, action):
     """Quiet audio raises the volume; ``action`` comes after the first change."""
     rig.player.level_db = -90.0

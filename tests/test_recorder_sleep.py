@@ -10,6 +10,7 @@ from recording import Rig
 
 from spool import record_cmd
 from spool.limits import Limits
+from spool.take import save_take
 
 SLEPT_S = 600.0
 FIRST = tone(-12, 1.0)
@@ -147,6 +148,54 @@ def test_a_sleep_just_before_the_end_is_noted(tmp_path):
     assert (record.status, record.stop_reason) == ("complete", "owner")
     assert kinds(notices) == ["dropout"] and record.notices == tuple(notices)
     assert record.flags == ("possible_dropout",)
+
+
+def test_a_failed_save_of_a_sleep_at_resume_leaves_no_stream_open(tmp_path):
+    clock = FakeClock()
+    player = FakePlayer([Audio(FIRST), Lost(), Audio(SECOND)], clock)
+    failed = []
+
+    def save(take_dir, record):
+        if not failed and "dropout" in kinds(record.notices):
+            failed.append(True)
+            raise RuntimeError("no save")
+        save_take(take_dir, record)
+
+    harness(
+        tmp_path,
+        [],
+        clock=clock,
+        player=player,
+        boot=asleep_once(clock, lambda: len(player.streams) > 1),
+        save=save,
+    )
+    assert failed and len(player.streams) == 2
+    assert all(stream.closed for stream in player.streams)
+
+
+def test_a_boot_clock_that_fails_at_the_end_still_lets_the_take_end(tmp_path):
+    clock = FakeClock()
+    player = FakePlayer([Audio(LONG)], clock)
+    stops = []
+
+    def stop_requested():
+        stops.append(player.stop_requested())
+        return stops[-1]
+
+    def boot():
+        if any(stops):
+            raise OSError("no clock")
+        return clock()
+
+    record, _, _ = harness(
+        tmp_path,
+        [],
+        clock=clock,
+        player=player,
+        stop_requested=stop_requested,
+        boot=boot,
+    )
+    assert (record.status, record.stop_reason) == ("complete", "owner")
 
 
 def test_a_sleep_before_the_first_audio_is_in_no_gap(tmp_path):
