@@ -123,6 +123,25 @@ def test_run_starts_up_to_a_window_apart_are_found(shift):
     assert not flat_topped(with_runs([first, first + 0.5, too_far], seconds=4.0))
 
 
+@pytest.mark.parametrize("value", [20000, -20000])
+@pytest.mark.parametrize(
+    ("starts", "louder_at"),
+    [((1.0, 1.08, 1.16), 0.05), ((0.02, 0.1, 0.18), 1.2)],
+    ids=["before", "after"],
+)
+def test_a_louder_sample_outside_the_window_hides_no_flat_top(starts, louder_at, value):
+    frames = with_runs(starts, value=value, seconds=1.25)  # one whole history
+    frames[round(louder_at * RATE), 0] = value * 5 // 4
+    assert flat_top_end(frames) == round(starts[-1] * RATE) + 8
+    assert flat_topped(frames)
+
+
+def test_a_louder_sample_inside_the_window_before_the_group_hides_it():
+    frames = with_runs([1.0, 1.08, 1.16], seconds=1.25)
+    frames[round(0.2 * RATE), 0] = 25000
+    assert not flat_topped(frames)
+
+
 def test_flat_top_end_is_where_the_last_grouped_run_ends():
     frames = with_runs([0.1, 0.3, 0.5, 1.8], seconds=2.0)
     assert flat_top_end(frames) == round(0.5 * RATE) + 8
