@@ -8,10 +8,12 @@ import fcntl
 import json
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
-from spool.library import safe_path
+from spool.fsutil import open_own_file
+from spool.library import library_folders, safe_path
 from spool.limits import LOCK_POLL_S, LOCK_RETRY_S
 from spool.take import TAKES_FOLDER, take_folder_name
 
@@ -20,12 +22,27 @@ DESCRIPTION_BYTES = 1024  # far more than any description takes
 
 
 class Busy(Exception):
-    """Another process holds the recording lock."""
+    """Another process, recording or importing, holds the lock."""
+
+
+@dataclass(frozen=True)
+class _Description:
+    """What the holder of the lock says it is recording."""
+
+    tape: str
+    take: int
+    folder: tuple[int, int]  # the tape folder's st_dev and st_ino
+
+
+def _identity(folder: Path) -> tuple[int, int]:
+    """Which folder this is, whatever it is called. Links are followed."""
+    found = folder.stat()
+    return found.st_dev, found.st_ino
 
 
 def _open(root: Path, flags: int) -> int:
-    # O_NOFOLLOW: the file is emptied, so it must never be a link to another.
-    return os.open(safe_path(root) / LOCK_FILE, flags | os.O_NOFOLLOW, 0o666)
+    # The file is emptied, so it must never be another file under this name.
+    return open_own_file(safe_path(root) / LOCK_FILE, flags)
 
 
 def _try_lock(descriptor: int, kind: int) -> bool:
@@ -43,14 +60,15 @@ def _lock_with_retries(descriptor: int, root: Path) -> None:
             return
         time.sleep(LOCK_POLL_S)
     if not _try_lock(descriptor, fcntl.LOCK_EX):
-        raise Busy(f"another recording is using the library {root}")
+        raise Busy(f"a recording or an import is using the library {root}")
 
 
 class RecordingLock:
     """The held lock of a library. Release it, or use it in a ``with`` block."""
 
-    def __init__(self, descriptor: int) -> None:
+    def __init__(self, descriptor: int, root: Path) -> None:
         self._descriptor: int | None = descriptor
+        self._root = root
 
     @classmethod
     def acquire(cls, root: Path) -> Self:
@@ -62,13 +80,19 @@ class RecordingLock:
         except BaseException:
             os.close(descriptor)
             raise
-        return cls(descriptor)
+        return cls(descriptor, root)
 
     def describe(self, tape: str, take: int) -> None:
-        """Say which take is being recorded. Do this before creating it."""
+        """Say which take is being recorded. Do this before creating it.
+
+        The tape folder must exist: it is later known by its identity, so that
+        renaming it, or a link to it, does not make the take look dead.
+        """
         if self._descriptor is None:
             raise ValueError("the recording lock has been released")
-        content = json.dumps({"tape": tape, "take": take}).encode("utf-8")
+        device, inode = _identity(self._root / tape)
+        described = {"tape": tape, "take": take, "dev": device, "ino": inode}
+        content = json.dumps(described).encode("utf-8")
         if os.pwrite(self._descriptor, content, 0) != len(content):
             raise OSError(f"{LOCK_FILE} was only partly written")
         os.ftruncate(self._descriptor, len(content))
@@ -85,19 +109,21 @@ class RecordingLock:
         self.release()
 
 
-def _parse(content: bytes) -> tuple[str, int] | None:
+def _parse(content: bytes) -> _Description | None:
     try:
         data = json.loads(content)
         tape, take = data["tape"], data["take"]
+        device, inode = data["dev"], data["ino"]
     except (ValueError, KeyError, TypeError):
         return None
-    if isinstance(tape, str) and type(take) is int:
-        return tape, take
+    # An exact type check: true is not a number of anything.
+    if isinstance(tape, str) and all(type(n) is int for n in (take, device, inode)):
+        return _Description(tape, take, (device, inode))
     return None
 
 
-def active_take(root: Path) -> tuple[str, int] | None:
-    """The tape number and take being recorded now, or None.
+def _live_description(root: Path) -> _Description | None:
+    """What is being recorded now, or None.
 
     Looking takes a shared lock for a moment, so that two who look at once do not
     take each other for a recorder. Creates nothing.
@@ -114,18 +140,36 @@ def active_take(root: Path) -> tuple[str, int] | None:
         os.close(descriptor)
 
 
+def active_take(root: Path) -> tuple[str, int] | None:
+    """The tape number and take being recorded now, or None.
+
+    The number is the one the recorder was given; the folder may since have been
+    renamed.
+    """
+    live = _live_description(root)
+    return None if live is None else (live.tape, live.take)
+
+
+def _is_take(take_dir: Path, tape: Path, live: _Description) -> bool:
+    """Whether ``take_dir`` is the described take, taking ``tape`` for its tape."""
+    try:
+        if _identity(tape) != live.folder:
+            return False
+        return take_dir.samefile(tape / TAKES_FOLDER / take_folder_name(live.take))
+    except FileNotFoundError:
+        return False  # the recorder has described its take but not yet made it
+
+
 def is_live(root: Path, take_dir: Path) -> bool:
     """Whether ``take_dir`` is the folder of the take being recorded now.
 
     Judged by which folder it is, not what it is called: through links one folder
-    can be reached under several tape and take names.
+    can be reached under several tape and take names, and the tape folder can be
+    renamed while it is recorded. So the described tape folder is looked for by
+    identity, above ``take_dir`` and in the library.
     """
-    live = active_take(root)
+    live = _live_description(root)
     if live is None:
         return False
-    tape, number = live
-    described = root / tape / TAKES_FOLDER / take_folder_name(number)
-    try:
-        return take_dir.samefile(described)
-    except FileNotFoundError:
-        return False  # the recorder has described its take but not yet made it
+    tapes = (take_dir.parent.parent, *library_folders(root))
+    return any(_is_take(take_dir, tape, live) for tape in tapes)

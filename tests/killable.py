@@ -29,7 +29,7 @@ def main(library: Path) -> None:
     clock = RealClock()
     chunk = Audio(tone(-12, 0.25))
     player = FakePlayer([chunk] * (SECONDS * 4), clock)
-    library.mkdir(parents=True)
+    (library / "002").mkdir(parents=True)  # a tape exists before it is described
     with RecordingLock.acquire(library) as lock:
         lock.describe("002", 1)  # the take that harness creates
         harness(library, [], clock=clock, player=player)

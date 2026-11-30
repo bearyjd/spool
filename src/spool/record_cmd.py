@@ -24,10 +24,11 @@ from pathlib import Path
 from typing import TextIO
 
 from spool import alerts, awake
-from spool.audio.base import Identity, Mixer, Player, SourceError, Stream
+from spool.audio.base import Identity, Mixer, Player, PlayerBusy, SourceError, Stream
 from spool.calibrate import CalibrationResult, calibrate
 from spool.card import load_card
-from spool.faults import close_stream
+from spool.faults import busy, close_stream
+from spool.fsutil import open_own_file
 from spool.library import LibraryError, is_managed_tape, safe_path, tape_dir
 from spool.limits import RATE, Limits, cap_seconds
 from spool.lock import Busy, RecordingLock
@@ -50,6 +51,7 @@ OVERRIDE = "override"  # typed to record after a failed calibration
 CARD_FILE = "card.toml"
 LOG_FOLDER = "logs"  # in the tape's folder, one file for each take
 PROGRAM_LOG = "spool.log"  # in the library
+APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT  # of both logs
 CONTAINER_MARKERS = ("/run/.containerenv", "/.dockerenv")
 
 COMPLETE_EXIT = 0
@@ -161,18 +163,14 @@ class _ProgramLog(logging.FileHandler):
     def _open(self) -> TextIOWrapper:
         """Open the log to append to it, or the null device if it is refused.
 
-        A link, symbolic or hard, is refused: it could lead to a master. Nothing
-        is said of it, since the terminal must not be waited for.
+        ``open_own_file`` says what is refused. Nothing is said of it, since the
+        terminal must not be waited for.
         """
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
         try:
-            descriptor = os.open(self.baseFilename, flags, 0o666)
-            if os.fstat(descriptor).st_nlink == 1:
-                return open(descriptor, "w", encoding="utf-8", errors="replace")
-            os.close(descriptor)
+            descriptor = open_own_file(self.baseFilename, APPEND_FLAGS)
         except OSError:
-            pass
-        return open(os.devnull, "w", encoding="utf-8")
+            return open(os.devnull, "w", encoding="utf-8")
+        return open(descriptor, "w", encoding="utf-8", errors="replace")
 
 
 @contextlib.contextmanager
@@ -311,7 +309,10 @@ def _calibrate(session: _Session, identity: Identity) -> _Level:
         "Play a loud passage from whichever side is loaded, then press Enter."
     )
     session.stop.check()
-    stream = session.player.open(identity)
+    try:
+        stream = session.player.open(identity)
+    except PlayerBusy as error:
+        raise Refused(busy(error).message) from error
     try:
         if not stream.identity.same_player(identity):
             raise Refused("the audio stream is not from the expected player")
@@ -366,10 +367,8 @@ def _clock(seconds: float) -> str:
 def _append_log(path: Path, notice: Notice) -> None:
     message = " ".join(notice.message.splitlines())
     line = f"{_clock(notice.at_s)}  {notice.kind}: {message}\n"
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
     try:
-        # Not following a link: it could lead to a master.
-        descriptor = os.open(path, flags, 0o666)
+        descriptor = open_own_file(path, APPEND_FLAGS)
         with open(descriptor, "w", encoding="utf-8", errors="replace") as file:
             file.write(line)
     except Exception:  # whatever it is, the take goes on
@@ -380,8 +379,8 @@ def _deps(session: _Session, log: Path, confirmed: Callable[[], bool]) -> Deps:
     io, terminal = session.io, session.terminal
 
     def notify(notice: Notice) -> None:
-        terminal.end_progress()
         io.alerter(notice)  # first: it waits for neither the terminal nor the disk
+        terminal.end_progress()
         _append_log(log, notice)
 
     def show(seconds: float, peak: float) -> None:

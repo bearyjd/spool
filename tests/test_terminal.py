@@ -106,6 +106,10 @@ def test_a_paused_terminal_never_blocks(pipe):
         # One write is stuck; the others were dropped, not piled up behind it.
         assert threading.active_count() == before + 1
         close(pipe, "read")  # the stuck write fails and its thread ends
+        # Waited for: what it logs as it fails must not reach a later test.
+        while threading.active_count() > before and time.monotonic() - started < 5:
+            time.sleep(0.01)
+        assert threading.active_count() == before
 
 
 class _Gone(io.StringIO):

@@ -531,15 +531,17 @@ def test_everything_is_synced_before_the_take_appears(tape, sources):
 
 
 @pytest.mark.parametrize("kind", ["file", "dangling link"])
-def test_what_holds_the_next_take_name_is_never_replaced(tape, sources, kind):
+def test_what_takes_the_next_take_name_meanwhile_is_not_replaced(tape, sources, kind):
     target = tape / "takes" / "01"
-    if kind == "file":
-        target.write_bytes(b"mine")
-    else:
-        target.symlink_to(tape / "nowhere")
+
+    def make():
+        if kind == "file":
+            target.write_bytes(b"mine")
+        else:
+            target.symlink_to(tape / "nowhere")
 
     with pytest.raises(ImportRefused, match="already exists"):
-        import_take(tape, [make_wav(sources)], ())
+        import_take(tape, [make_wav(sources)], (), fsync=once(make))
 
     assert target.is_symlink() or target.read_bytes() == b"mine"
 
@@ -752,3 +754,12 @@ def test_command_rejects_a_bad_gap(library, sources, capsys, gap):
     assert stopped.value.code == 2
     assert "--gap" in capsys.readouterr().err
     assert entries(library / "001") == []
+
+
+def test_a_file_under_a_take_number_is_passed_over(library, tape, sources):
+    held = tape / "takes" / "01"
+    held.write_text("mine")
+    assert main(["import", "001", str(make_wav(sources))]) == 0
+    assert load_take(tape / "takes" / "02").number == 2
+    assert held.read_text() == "mine"
+    assert sorted(entry.name for entry in (tape / "takes").iterdir()) == ["01", "02"]

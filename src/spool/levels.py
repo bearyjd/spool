@@ -5,6 +5,7 @@ fractions of full scale.
 """
 
 import numpy as np
+from scipy.ndimage import maximum_filter1d, minimum_filter1d
 from scipy.signal import butter, sosfilt, sosfilt_zi
 
 from spool.limits import BYTES_PER_FRAME, CHANNELS, RATE, Limits
@@ -75,41 +76,50 @@ def has_full_scale(frames: np.ndarray) -> bool:
     return bool(np.any(frames >= CLIPPED_SAMPLE) or np.any(frames <= -CLIPPED_SAMPLE))
 
 
-def _runs(mask: np.ndarray, length: int) -> tuple[np.ndarray, np.ndarray]:
-    """Starts and ends of the unbroken stretches of at least ``length``."""
-    padded = np.concatenate(([False], mask, [False]))
-    edges = np.flatnonzero(padded[1:] != padded[:-1])
-    starts, ends = edges[::2], edges[1::2]
-    long_enough = ends - starts >= length
-    return starts[long_enough], ends[long_enough]
+def _loud_flat_runs(
+    samples: np.ndarray, limits: Limits
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Starts, ends and values of the flat stretches loud enough to be clipping.
+
+    Each is at least ``flat_run`` identical samples at ``flat_peak_db`` or above.
+    """
+    changes = np.flatnonzero(samples[1:] != samples[:-1]) + 1
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [len(samples)]))
+    values = samples[starts].astype(np.int32)  # -32768 has no positive int16
+    floor = FULL_SCALE * 10 ** (limits.flat_peak_db / 20)
+    kept = (ends - starts >= limits.flat_run) & (np.abs(values) >= floor)
+    return starts[kept], ends[kept], values[kept]
 
 
 def _channel_flat_end(samples: np.ndarray, limits: Limits) -> int:
-    floor = FULL_SCALE * 10 ** (limits.flat_peak_db / 20)
-    extremes = {int(samples.max()), int(samples.min())}
-    runs = [
-        _runs(samples == extreme, limits.flat_run)
-        for extreme in extremes
-        if abs(extreme) >= floor
-    ]
-    count = sum(len(starts) for starts, _ in runs)
-    if count < limits.flat_runs:
+    starts, ends, values = _loud_flat_runs(samples, limits)
+    if len(starts) < limits.flat_runs:
         return 0
-    # Runs at the two extremes cannot overlap, so both orders agree.
-    starts = np.sort(np.concatenate([starts for starts, _ in runs]))
-    ends = np.sort(np.concatenate([ends for _, ends in runs]))
-    others = limits.flat_runs - 1
-    spans = starts[others:] - starts[: count - others]
-    grouped = np.flatnonzero(spans <= round(limits.flat_window_s * RATE))
-    return int(ends[grouped[-1] + others]) if grouped.size else 0
+    size = round(limits.flat_window_s * RATE) + limits.flat_run
+    done = starts + limits.flat_run - 1  # the sample that makes each long enough
+    # The extremes of the window that closes on each sample.
+    closing = {"size": size, "origin": (size - 1) // 2, "mode": "nearest"}
+    highest = maximum_filter1d(samples, **closing)[done]
+    lowest = minimum_filter1d(samples, **closing)[done]
+    # Newest first: the first run found to complete a group is the last that does.
+    for last in np.flatnonzero((values == highest) | (values == lowest))[::-1]:
+        seen = values[: last + 1]
+        inside = ends[: last + 1] > done[last] - size + limits.flat_run
+        at_extreme = (seen == highest[last]) | (seen == lowest[last])
+        if np.count_nonzero(inside & at_extreme) >= limits.flat_runs:
+            return int(ends[last])
+    return 0
 
 
 def flat_top_end(frames: np.ndarray, limits: Limits = DEFAULT_LIMITS) -> int:
-    """Where the last flat-topped stretch in one window ends; 0 if there is none.
+    """Where the last flat-topped stretch in ``frames`` ends; 0 if there is none.
 
     That is ``flat_runs`` stretches of ``flat_run`` identical samples, starting
-    within ``flat_window_s`` of each other, at the highest or lowest value that
-    either channel of ``frames`` holds. Pass at most ``flat_history_frames``.
+    within ``flat_window_s`` of each other, each at the highest or lowest value
+    its channel holds in the window that closes as the last of them has become
+    long enough. A louder sample after that, or further back, hides nothing.
+    Pass at most ``flat_history_frames``: the history only joins up the blocks.
     """
     if not len(frames):
         return 0
