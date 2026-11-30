@@ -166,6 +166,18 @@ def test_dead_take_with_an_alias_is_recovered_once(tmp_path, reports, make_alias
     assert reports == []
 
 
+def test_renaming_the_tape_mid_recording_leaves_the_live_take_alone(tmp_path, reports):
+    tape = make_tape(tmp_path)
+    with RecordingLock.acquire(tmp_path) as held:
+        held.describe("002", 1)
+        dead_take(tape)
+        tape.rename(tmp_path / "007")
+        before = snapshot(tmp_path)
+        assert run(tmp_path, reports) == ()
+        assert snapshot(tmp_path) == before
+    assert reports == []
+
+
 def test_dead_take_is_recovered_before_the_next_has_a_folder(tmp_path, reports):
     dead_take(make_tape(tmp_path))
     with RecordingLock.acquire(tmp_path) as held:
