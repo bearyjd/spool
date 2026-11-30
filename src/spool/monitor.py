@@ -135,6 +135,22 @@ class Monitor:
         self._pending = audio[whole:].copy()
         return notices
 
+    def finish(self) -> tuple[Notice, ...]:
+        """Check the audio still waiting for a full block for clipping.
+
+        For the end of a take. Nothing else is judged on so short a stretch, and a
+        second call finds nothing left.
+        """
+        tail, self._pending = self._pending, self._pending[:0]
+        if not len(tail):
+            return ()
+        self._frames_done += len(tail)
+        at_s = self._frames_done / RATE
+        return tuple(
+            Notice(kind, at_s, message)
+            for kind, message in self._check_clipping(tail)
+        )
+
     def _block(self, block: np.ndarray) -> list[Notice]:
         self._frames_done += len(block)
         filtered = self._high_pass(block / FULL_SCALE)

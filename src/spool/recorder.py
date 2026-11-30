@@ -479,6 +479,14 @@ class _Capture:
             return done
         return replace(done, status="interrupted")
 
+    def _check_tail(self) -> tuple[Notice, ...]:
+        """The check of the take's last audio, too short to be checked before."""
+        try:
+            return self._monitor.finish()
+        except Exception:  # a bug here must not change how the take ended
+            logger.exception("the end of the audio could not be checked")
+            return ()
+
     def _final_notices(
         self, end: End, checks: tuple[Notice, ...]
     ) -> tuple[Notice, ...]:
@@ -494,11 +502,12 @@ class _Capture:
         """Close the audio, then save how the take ended."""
         free_reserve(self._take_dir)  # its room is for finishing and saving
         finished = self._finish_audio()
+        tail = self._check_tail()
         try:
             checks = self._end_checks(end.reason in STOP_ENDS)
         except Exception as error:  # noqa: BLE001 - the take must still end
             end, checks = unexpected(error), ()
-        notices = self._final_notices(end, checks)
+        notices = self._final_notices(end, (*tail, *checks))
         # Left as "recording" if unfinished, so that the next start recovers it.
         record = self._finished(end.reason) if finished else self._record
         for notice in notices:

@@ -25,6 +25,7 @@ from fakes import (
 from spool.audio.base import PlayerBusy, StreamLost
 from spool.levels import to_frames
 from spool.limits import BYTES_PER_FRAME, RATE, Limits
+from spool.monitor import Monitor
 from spool.repeat import RepeatDetector, RepeatParams
 from spool.take import load_take, save_take
 
@@ -641,3 +642,35 @@ def test_failing_stream_close_does_not_lose_the_result(tmp_path, caplog):
     player = FakePlayer([Audio(tone(-12, 0.5))], clock, close_error=StreamLost("gone"))
     record, _, _ = harness(tmp_path, [], clock=clock, player=player)
     assert record.status == "complete" and "gone" in caplog.text
+
+
+def clipped_at_the_end(seconds):
+    """A quiet tone whose last sample but one is at full scale."""
+    frames = to_frames(tone(-20, seconds)).copy()
+    frames[-2, 0] = 32767
+    return frames.tobytes()
+
+
+def test_clipping_in_the_last_partial_block_flags_the_take(tmp_path):
+    first, tail = tone(-12, 0.5), clipped_at_the_end(0.1)
+    record, notices, take_dir = harness(tmp_path, [Audio(first), Audio(tail)])
+    assert (record.status, record.stop_reason) == ("complete", "owner")
+    assert record.flags == ("clipping",)
+    assert kinds(notices) == ["clipping"] and record.notices == tuple(notices)
+    assert notices[0].at_s == pytest.approx(0.6)
+    assert recorded(take_dir) == first + tail
+    assert_saved(take_dir, record)
+
+
+def test_a_failed_check_of_the_last_audio_keeps_the_stop_reason(
+    tmp_path, monkeypatch, caplog
+):
+    def broken(monitor):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(Monitor, "finish", broken)
+    record, notices, take_dir = harness(tmp_path, [Audio(tone(-12, 0.6))])
+    assert (record.status, record.stop_reason) == ("complete", "owner")
+    assert notices == []
+    assert "end of the audio could not be checked" in caplog.text
+    assert_saved(take_dir, record)

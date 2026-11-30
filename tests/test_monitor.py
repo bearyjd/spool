@@ -337,3 +337,62 @@ def test_empty_feed():
 def test_wrong_kind_of_frames_is_refused(frames):
     with pytest.raises(ValueError, match="int16"):
         Monitor(SHORT).feed(frames)
+
+
+def spiked(pcm: bytes):
+    """The audio as frames, with one sample at full scale in the middle."""
+    frames = to_frames(pcm).copy()
+    frames[len(frames) // 2, 0] = 32767
+    return frames
+
+
+def test_finish_checks_the_last_partial_block_for_clipping():
+    monitor = Monitor(SHORT)
+    assert feed(monitor, sound(1.0)) == []
+    assert monitor.feed(spiked(sound(0.1))) == ()
+    [notice] = monitor.finish()
+    assert (notice.kind, notice.at_s) == ("clipping", 1.1)
+
+
+def test_finish_finds_a_flat_top_below_full_scale_in_the_last_partial_block():
+    monitor = Monitor(SHORT)
+    assert feed(monitor, sound(1.0), clipping(0.1)) == []
+    assert [n.kind for n in monitor.finish()] == ["clipping"]
+
+
+def test_finish_reports_the_last_partial_block_only_once():
+    monitor = Monitor(SHORT)
+    monitor.feed(spiked(sound(0.1)))
+    assert [n.kind for n in monitor.finish()] == ["clipping"]
+    assert monitor.finish() == ()
+
+
+def test_finish_does_not_repeat_a_clipping_episode_already_reported():
+    monitor = Monitor(SHORT)
+    assert [n.kind for n in feed(monitor, clipping(0.6))] == ["clipping"]
+    assert monitor.finish() == ()
+
+
+def test_finish_with_no_audio_left_over_reports_nothing():
+    monitor = Monitor(SHORT)
+    assert monitor.finish() == ()
+    feed(monitor, sound(0.5))
+    assert monitor.finish() == ()
+
+
+@pytest.mark.parametrize("before_s", [0.0, 2.0])
+@pytest.mark.parametrize("frames", [1, 8, 25, 480, 11_999])
+@pytest.mark.parametrize("db", [OFF, BLANK_DB, -25.0, -0.5])
+def test_finish_raises_no_false_alarm_on_a_short_unclipped_tail(before_s, frames, db):
+    monitor = Monitor(SHORT)
+    if before_s:
+        feed(monitor, sound(before_s))
+    assert feed(monitor, tone(db, frames / RATE)) == []
+    assert monitor.finish() == ()
+
+
+def test_finish_checks_nothing_but_clipping():
+    monitor = Monitor(replace(SHORT, zeros_s=1.1, silence_s=1.25, dead_s=1.25))
+    monitor.confirm_play()
+    assert feed(monitor, zeros(1.2)) == []
+    assert monitor.finish() == ()
