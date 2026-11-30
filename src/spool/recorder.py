@@ -213,7 +213,7 @@ class _Capture:
         except (SourceError, OSError) as error:
             return self._fault(error)
         if foreign:
-            return self._stop() or moved("the audio stream moved away from the player")
+            return self._moved()
         self._take_in(chunk, read_at, read_at - asked_at)
         end = self._deadline() or self._check_space() or self._check_open()
         # A full disk that a save has met, in any of the above, comes first.
@@ -226,6 +226,20 @@ class _Capture:
         if reason == "terminated":
             return End(reason, "interrupted", "the recording was terminated")
         return End(reason)
+
+    def _moved(self) -> End:
+        """How audio from elsewhere ends capture. None of it is kept.
+
+        A stop that has been asked for wins; the owner's is told of the move.
+        """
+        stop = self._stop()
+        message = "the audio stream moved away from the player"
+        if stop is None:
+            return moved(message)
+        if stop.reason != "owner":
+            return stop
+        message = f"{message} as the recording was stopped; that audio was not saved"
+        return replace(stop, kind="moved", message=message)
 
     def _fault(self, error: Exception) -> End:
         # A stop signal can also take down the capture process, which then looks

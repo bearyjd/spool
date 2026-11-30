@@ -240,9 +240,25 @@ def test_a_stop_during_the_pass_wins_over_moved_and_stall(
         tmp_path, [], clock=clock, player=player, limits=SHORT
     )
     assert (record.status, record.stop_reason) == (status, stop)
-    assert kinds(notices) == ([] if stop == "owner" else ["interrupted"])
+    # The owner is told that the last audio came from elsewhere and was left out.
+    said = ["moved"] if isinstance(fault, Moved) else []
+    assert kinds(notices) == (said if stop == "owner" else ["interrupted"])
+    assert record.notices == tuple(notices)
     assert record.flags == ("no_programme",)  # not possibly truncated by a fault
     assert segment_audio(take_dir, 1) == FIRST
+    assert len(record.segments) == 1 and len(player.streams) == 1  # no reconnect
+
+
+@pytest.mark.parametrize("target", [OTHER, REPLUGGED, None])
+def test_a_stop_as_the_stream_moves_says_so(tmp_path, target):
+    audio = tone(-12, 4.0)
+    script = [Audio(audio), Moved(target, FOREIGN)]
+    record, notices, take_dir = harness(tmp_path, script)
+    assert (record.status, record.stop_reason) == ("complete", "owner")
+    [notice] = notices
+    assert (notice.kind, notice.at_s) == ("moved", 4.0)
+    assert "that audio was not saved" in notice.message
+    assert record.flags == () and segment_audio(take_dir, 1) == audio
 
 
 @pytest.mark.parametrize("stop", ["owner", "terminated"])
