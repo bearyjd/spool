@@ -42,7 +42,8 @@ def preflight(
     """The player to record from, or PreflightError with every problem found.
 
     The disk space is checked where ``destination``, a folder the take is to be
-    written in or under, is. ``host_required`` names the programs needed on the host of a container.
+    written in or under, is. ``host_required`` names the programs needed on the
+    host of a container.
     """
     problems = _check_programs(required, host_required, which, run)
     identity, player_problem = _check_player(player, limits, now)
