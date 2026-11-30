@@ -147,8 +147,8 @@ delivers audio again, capture resumes into a new segment, the missing stretch is
 recorded and the take stays flagged. If not, the take ends as interrupted, with
 an alert. The phase 1 plan sets and tests the stall deadline and the wait.
 Running out of space ends the take as interrupted. A side is never stitched
-across a gap: the owner rewinds and records a new take. Earlier takes are kept
-and the owner picks one in review.
+across a gap: the owner records a new take. Earlier takes are kept and the owner
+picks one in review.
 
 ### Stopping
 - **Startup deadline:** if no audio arrives within 15 minutes, stop and alert.
@@ -263,8 +263,8 @@ from the private library.
   with about 0.6 s missing between them: import them as two segments with a gap.
 - Each side's FLAC matches its sample range exactly; subtitles stay in step on
   both sides of the join.
-- Hands-on time per tape is under 10 minutes including calibration, rewind and
-  review, excluding listening.
+- Hands-on time per tape is under 10 minutes including calibration and review,
+  excluding listening.
 
 **Phase 3**
 - Automatic stopping: the silence and repeat rules cause zero early stops across

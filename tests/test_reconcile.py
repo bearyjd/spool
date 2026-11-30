@@ -21,7 +21,7 @@ from spool import reconcile as reconcile_module
 from spool.faults import RESERVE_FILE
 from spool.lock import RecordingLock
 from spool.notice import Notice
-from spool.reconcile import reconcile
+from spool.reconcile import reconcile, recover_and_warn
 from spool.take import (
     RECORD_FILE,
     Segment,
@@ -585,3 +585,16 @@ def test_a_reserve_that_cannot_be_removed_is_reported(tmp_path, reports, monkeyp
     assert len(run(tmp_path, reports)) == 1  # recovered all the same
     [report] = reports
     assert "tape 002 take 01" in report and RESERVE_FILE in report
+
+
+def test_recovery_warns_of_problems_then_of_each_interrupted_take(tmp_path, reports):
+    folder = dead_take(make_tape(tmp_path))
+    (folder / segment_name(1)).unlink()
+
+    recover_and_warn(tmp_path, reports.append)
+    recover_and_warn(tmp_path, reports.append)  # nothing is newly recovered
+
+    assert reports == [
+        "tape 002 take 01: seg-001.wav is missing",
+        "tape 002 take 01 was interrupted; what could be recovered of it has been",
+    ]

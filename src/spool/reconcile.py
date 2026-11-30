@@ -184,3 +184,12 @@ def reconcile(
         for folder in library_folders(root)
         for entry in _recover_tape(root, folder, save, report)
     )
+
+
+def recover_and_warn(root: Path, warn: Report) -> None:
+    """Reconcile, telling ``warn`` what is reported and which takes were recovered."""
+    for tape, record in reconcile(root, report=warn):
+        warn(
+            f"tape {tape} take {record.number:02d} was interrupted; "
+            "what could be recovered of it has been"
+        )

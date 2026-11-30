@@ -12,7 +12,7 @@ from spool.card import Card, encode_card, save_new
 from spool.fsutil import fsync_dir, write_json
 from spool.library import STATE_FILE, LibraryError, is_spool_tape, tape_dir
 from spool.limits import Limits
-from spool.reconcile import reconcile
+from spool.reconcile import recover_and_warn
 from spool.record_cmd import detect_container, terminal_io
 from spool.record_cmd import record as record_tape
 from spool.settings import CONFIG_FILE, Settings, load_settings
@@ -96,11 +96,7 @@ def _warn(message: str) -> None:
 
 
 def _status(settings: Settings) -> int:
-    for tape, record in reconcile(settings.library, report=_warn):
-        _warn(
-            f"tape {tape} take {record.number:02d} was interrupted; "
-            "what could be recovered of it has been"
-        )
+    recover_and_warn(settings.library, _warn)
     print(render_status(settings.library))
     return 0
 

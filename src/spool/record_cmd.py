@@ -19,6 +19,7 @@ from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from functools import partial
+from io import TextIOWrapper
 from pathlib import Path
 from typing import TextIO
 
@@ -32,7 +33,7 @@ from spool.limits import RATE, Limits, cap_seconds
 from spool.lock import Busy, RecordingLock
 from spool.notice import Notice
 from spool.preflight import PreflightError, preflight
-from spool.reconcile import reconcile
+from spool.reconcile import recover_and_warn
 from spool.recorder import Deps, run_take
 from spool.settings import Settings
 from spool.take import TakeRecord, create_take_dir, next_take_number, save_take
@@ -154,6 +155,26 @@ def terminal_io(stdin: int, out: TextIO, in_container: bool) -> RecordIO:
     )
 
 
+class _ProgramLog(logging.FileHandler):
+    """The log in the library, never written through a link."""
+
+    def _open(self) -> TextIOWrapper:
+        """Open the log to append to it, or the null device if it is refused.
+
+        A link, symbolic or hard, is refused: it could lead to a master. Nothing
+        is said of it, since the terminal must not be waited for.
+        """
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+        try:
+            descriptor = os.open(self.baseFilename, flags, 0o666)
+            if os.fstat(descriptor).st_nlink == 1:
+                return open(descriptor, "w", encoding="utf-8", errors="replace")
+            os.close(descriptor)
+        except OSError:
+            pass
+        return open(os.devnull, "w", encoding="utf-8")
+
+
 @contextlib.contextmanager
 def _logging_into(library: Path) -> Iterator[None]:
     """Send what is logged to a file in the library, never to a standard stream.
@@ -163,10 +184,8 @@ def _logging_into(library: Path) -> Iterator[None]:
     """
     handler: logging.Handler = logging.NullHandler()
     if library.is_dir():
-        path = safe_path(library / PROGRAM_LOG)
-        handler = logging.FileHandler(
-            path, encoding="utf-8", errors="replace", delay=True
-        )
+        # Only the folder is resolved: resolving the name too would follow a link.
+        handler = _ProgramLog(safe_path(library) / PROGRAM_LOG, delay=True)
     handler.setFormatter(logging.Formatter("%(asctime)s %(name)s: %(message)s"))
     root, raising = logging.getLogger(), logging.raiseExceptions
     logging.raiseExceptions = False  # a full disk must not print to the terminal
@@ -188,11 +207,7 @@ def _recover(session: _Session) -> None:
     def warn(message: str) -> None:
         session.terminal.line(f"warning: {message}")
 
-    for tape, record in reconcile(session.library, report=warn):
-        warn(
-            f"tape {tape} take {record.number:02d} was interrupted; "
-            "what could be recovered of it has been"
-        )
+    recover_and_warn(session.library, warn)
 
 
 def _tape_folder(library: Path, number: str) -> Path:

@@ -424,7 +424,7 @@ def test_preflight_needs_longest_take_plus_margin(): ...
 
 **Interfaces — Produces:** `make_backend(settings) -> tuple[Player, Mixer, tuple[str, ...]]` (third item: required programs; raises `SourceError("no capture backend yet")` until Task 13); `record(number: str, settings, backend, io, limits) -> int` where `io` bundles `ask(prompt) -> str`, `out`, clock, alerter, keep-awake and signal source so tests replace them.
 
-Order: reconcile and warn → load card → lock → keep awake → preflight → "play a loud passage, press Enter" → calibrate → on failure continue only if the owner types `override` → "rewind, press Enter" → number, describe, create and save the take → "press play (Enter to confirm)" → `run_take` → summary. Exit 0 complete, 2 interrupted, 1 refused, 130 cancelled before the take exists.
+Order: reconcile and warn → load card → lock → keep awake → preflight → "play a loud passage, press Enter" → calibrate → on failure continue only if the owner types `override` → close the calibration stream → number, describe, create and save the take → "press play (Enter to confirm)", no rewind needed → `run_take` → summary. Exit 0 complete, 2 interrupted, 1 refused, 130 cancelled before the take exists.
 
 - [ ] **Step 1: Write failing tests**
 

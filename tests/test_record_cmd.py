@@ -467,9 +467,26 @@ def test_logging_goes_to_a_file_in_the_library(rig, capfd):
 
     at_read(rig, TAKE, 2, warn)
     handlers = list(logging.getLogger().handlers)
+    (rig.library / "spool.log").write_text("earlier\n")
     rig.record()
-    assert "something odd" in (rig.library / "spool.log").read_text()
+    log = (rig.library / "spool.log").read_text()
+    assert log.startswith("earlier\n") and "something odd" in log
     assert logging.getLogger().handlers == handlers and logging.raiseExceptions
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symbolic", "hard"])
+def test_a_program_log_that_is_a_link_is_left_alone(rig, capfd, link):
+    master = rig.library / "seg-001.wav"
+    master.write_bytes(b"a master")
+    link(master, rig.library / "spool.log")
+
+    def warn():
+        logging.getLogger("spool.test").warning("something odd")
+
+    at_read(rig, TAKE, 2, warn)
+    assert rig.record() == 0
+    assert master.read_bytes() == b"a master"
     assert capfd.readouterr() == ("", "")
 
 
