@@ -232,11 +232,24 @@ def test_takes_are_numbered_after_the_largest(tmp_path):
     for name in ("01", "07", ".partial-ab", "old", "3-old"):
         (tape / "takes" / name).mkdir()
     (tape / "takes" / "12").write_text("a file is not a take")
-    assert next_take_number(tape) == 8
+    assert next_take_number(tape) == 13  # but it holds its number
     assert take_dirs(tape) == (
         (1, tape / "takes" / "01"),
         (7, tape / "takes" / "07"),
     )
+
+
+@pytest.mark.parametrize("kind", ["file", "dangling link"])
+def test_a_number_held_by_something_else_is_not_given_out(tmp_path, kind):
+    tape = make_tape(tmp_path)
+    held = tape / "takes" / "01"
+    if kind == "file":
+        held.write_text("mine")
+    else:
+        held.symlink_to("nowhere")
+    assert next_take_number(tape) == 2
+    assert take_dirs(tape) == ()
+    assert create_take_dir(tape, next_take_number(tape)).name == "02"
 
 
 def test_takes_are_listed_in_number_order(tmp_path):

@@ -109,16 +109,20 @@ def take_folder_name(number: int) -> str:
     return f"{number:02d}"
 
 
-def take_dirs(tape: Path) -> tuple[tuple[int, Path], ...]:
-    """A tape's take folders and their numbers, in number order."""
+def _take_entries(tape: Path) -> tuple[Path, ...]:
+    """Everything in a tape's takes folder; nothing if there is none."""
     try:
-        entries = tuple((tape / TAKES_FOLDER).iterdir())
+        return tuple((tape / TAKES_FOLDER).iterdir())
     except FileNotFoundError:
         return ()
+
+
+def take_dirs(tape: Path) -> tuple[tuple[int, Path], ...]:
+    """A tape's take folders and their numbers, in number order."""
     return tuple(
         sorted(
             (int(entry.name), entry)
-            for entry in entries
+            for entry in _take_entries(tape)
             if TAKE_NAME.fullmatch(entry.name) and entry.is_dir()
         )
     )
@@ -126,21 +130,24 @@ def take_dirs(tape: Path) -> tuple[tuple[int, Path], ...]:
 
 def partial_dirs(tape: Path) -> tuple[Path, ...]:
     """A tape's folders of imports that have not finished, by name."""
-    try:
-        entries = tuple((tape / TAKES_FOLDER).iterdir())
-    except FileNotFoundError:
-        return ()
     return tuple(
         sorted(
             entry
-            for entry in entries
+            for entry in _take_entries(tape)
             if entry.name.startswith(PARTIAL_PREFIX) and entry.is_dir()
         )
     )
 
 
 def next_take_number(tape: Path) -> int:
-    return max((number for number, _ in take_dirs(tape)), default=0) + 1
+    """The number after every one that is in use.
+
+    Anything named with a number uses it, a take folder or not (a file, a link to
+    nowhere): no new take could be made under that name.
+    """
+    names = (entry.name for entry in _take_entries(tape))
+    used = (int(name) for name in names if TAKE_NAME.fullmatch(name))
+    return max(used, default=0) + 1
 
 
 def ensure_takes_folder(tape: Path) -> Path:

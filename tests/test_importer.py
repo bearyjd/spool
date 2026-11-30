@@ -736,3 +736,12 @@ def test_command_rejects_a_bad_gap(library, sources, capsys, gap):
     assert stopped.value.code == 2
     assert "--gap" in capsys.readouterr().err
     assert entries(library / "001") == []
+
+
+def test_a_file_under_a_take_number_is_passed_over(library, tape, sources):
+    held = tape / "takes" / "01"
+    held.write_text("mine")
+    assert main(["import", "001", str(make_wav(sources))]) == 0
+    assert load_take(tape / "takes" / "02").number == 2
+    assert held.read_text() == "mine"
+    assert sorted(entry.name for entry in (tape / "takes").iterdir()) == ["01", "02"]

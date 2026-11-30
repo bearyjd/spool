@@ -422,6 +422,13 @@ def test_second_run_adds_take_02_and_keeps_01(rig):
     assert rig.take(2).number == 2
 
 
+def test_a_link_to_nowhere_under_a_take_number_does_not_stop_recording(rig):
+    (rig.tape / "takes" / "01").symlink_to("nowhere")
+    assert rig.record() == 0
+    assert rig.take(2).status == "complete"
+    assert (rig.tape / "takes" / "01").is_symlink()
+
+
 def test_log_is_written_inside_the_tape_folder(rig):
     def drop():
         raise StreamLost("unplugged")
