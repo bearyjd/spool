@@ -324,3 +324,21 @@ def test_status_with_a_fifo_for_a_lock_file_reports_and_recovers_nothing(
     assert "tape 002 take 01 was not recovered" in said
     assert ".record.lock is not used: it is not a regular file" in said
     assert snapshot(folder) == before  # whether it is live cannot be judged
+
+
+def test_status_with_a_fifo_for_a_record_reports_it_and_goes_on(
+    tmp_path, monkeypatch, capsys, deadline
+):
+    library = tmp_path / "tapes"
+    monkeypatch.setenv("SPOOL_LIBRARY", str(library))
+    tape = make_tape(library)
+    os.mkfifo(create_take_dir(tape, 1) / RECORD_FILE)
+    add_take(tape, 2)
+
+    assert main(["status"]) == 0
+
+    said = "".join(capsys.readouterr())
+    assert "tape 002 take 01 was not recovered" in said
+    assert "take 01  cannot read the record" in said
+    assert "take.json is not a regular file" in said
+    assert "take 02  complete" in said

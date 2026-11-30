@@ -7,7 +7,7 @@ from pathlib import Path
 
 import tomli_w
 
-from spool.fsutil import fsync_dir
+from spool.fsutil import fsync_dir, open_regular
 
 TAPE_MINUTES_RANGE = (1, 180)
 EXAMPLE_TAPE_MINUTES = 60  # shown in the commented-out line of a new card
@@ -92,7 +92,7 @@ def save_new(path: Path, card: Card) -> None:
 def load_card(path: Path) -> Card:
     """Read and validate a card. Errors name the file and the key."""
     try:
-        with path.open("rb") as file:
+        with open_regular(path) as file:
             data = tomllib.load(file)
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from error

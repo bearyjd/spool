@@ -144,3 +144,28 @@ def test_card_requires_number_and_label(tmp_path, key):
 def test_broken_card_names_the_file(tmp_path):
     with pytest.raises(ValueError, match=r"card\.toml"):
         load_card(written(tmp_path, "label = \n"))
+
+
+def fifo(path):
+    os.mkfifo(path)
+
+
+def device(path):
+    path.symlink_to(os.devnull)  # a device that ends at once, if it is ever read
+
+
+@pytest.mark.parametrize("make", [fifo, device])
+def test_a_card_that_is_not_a_file_is_refused_without_waiting(
+    tmp_path, deadline, make
+):
+    make(tmp_path / "card.toml")
+    with pytest.raises(OSError, match=r"card\.toml is not a regular file"):
+        load_card(tmp_path / "card.toml")
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_a_linked_card_is_read(tmp_path, link):
+    card = Card("002", "label")
+    save_new(tmp_path / "real.toml", card)
+    link(tmp_path / "real.toml", tmp_path / "card.toml")
+    assert load_card(tmp_path / "card.toml") == card

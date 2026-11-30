@@ -268,6 +268,21 @@ def test_a_damaged_card_is_refused(rig):
     assert "card.toml" in rig.said() and rig.events == []
 
 
+def test_a_card_that_is_a_fifo_is_refused_without_waiting(rig, deadline):
+    (rig.tape / "card.toml").unlink()
+    os.mkfifo(rig.tape / "card.toml")
+    assert rig.record() == 1
+    assert "card.toml is not a regular file" in rig.said() and rig.events == []
+
+
+def test_an_earlier_record_that_is_a_fifo_is_not_waited_for(rig, deadline):
+    (rig.tape / "takes" / "01").mkdir()
+    os.mkfifo(rig.tape / "takes" / "01" / "take.json")
+    assert rig.record() == 0
+    assert "take.json is not a regular file" in rig.said()
+    assert rig.take(2).status == "complete"
+
+
 # Calibration and override
 
 

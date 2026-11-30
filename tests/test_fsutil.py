@@ -95,3 +95,27 @@ def test_read_json_reports_nesting_too_deep_to_read_as_bad_content(tmp_path):
     path.write_text('{"a": ' * 100_000 + "1" + "}" * 100_000)
     with pytest.raises(ValueError, match="state: not valid JSON"):
         read_json(path)
+
+
+def fifo(path):
+    os.mkfifo(path)
+
+
+def device(path):
+    path.symlink_to(os.devnull)  # a device that ends at once, if it is ever read
+
+
+@pytest.mark.parametrize("make", [fifo, device])
+def test_read_json_refuses_what_is_not_a_file_without_waiting(
+    tmp_path, deadline, make
+):
+    make(tmp_path / "state")
+    with pytest.raises(OSError, match="state is not a regular file"):
+        read_json(tmp_path / "state")
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_read_json_reads_a_linked_file(tmp_path, link):
+    write_json(tmp_path / "real", {"version": 1})
+    link(tmp_path / "real", tmp_path / "state")
+    assert read_json(tmp_path / "state") == {"version": 1}

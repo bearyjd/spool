@@ -6,6 +6,7 @@ import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 
 def fsync_dir(path: Path, fsync: Callable[[int], object] | None = None) -> None:
@@ -36,6 +37,23 @@ def open_own_file(path: str | Path, flags: int) -> int:
         os.close(descriptor)
         raise
     return descriptor
+
+
+def open_regular(path: Path) -> BinaryIO:
+    """Open a regular file to read it, following links, without ever waiting.
+
+    Raises OSError for anything else: a FIFO could keep the caller waiting for
+    ever, even after it was told to stop. The caller closes the file.
+    """
+    # O_NONBLOCK: opening a FIFO must return, so that it can be refused.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return open(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def encode_json(data: dict) -> bytes:
@@ -70,8 +88,11 @@ def write_json(
 
 
 def read_json(path: Path) -> dict:
+    """Read a JSON object. Raises OSError, or ValueError naming the file."""
+    with open_regular(path) as file:
+        content = file.read()
     try:
-        data = json.loads(path.read_bytes())
+        data = json.loads(content)
     except (ValueError, RecursionError) as error:  # RecursionError: nested too deep
         raise ValueError(f"{path}: not valid JSON: {error}") from error
     if not isinstance(data, dict):

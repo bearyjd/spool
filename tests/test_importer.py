@@ -763,3 +763,15 @@ def test_a_file_under_a_take_number_is_passed_over(library, tape, sources):
     assert load_take(tape / "takes" / "02").number == 2
     assert held.read_text() == "mine"
     assert sorted(entry.name for entry in (tape / "takes").iterdir()) == ["01", "02"]
+
+
+def test_a_fifo_for_an_earlier_record_does_not_hold_up_an_import(
+    library, sources, capsys, deadline
+):
+    tape = make_tape(library, "001")
+    (tape / "takes" / "01").mkdir()
+    os.mkfifo(tape / "takes" / "01" / "take.json")
+
+    assert main(["import", "001", str(make_wav(sources))]) == 0
+
+    assert load_take(tape / "takes" / "02").source == "imported"
