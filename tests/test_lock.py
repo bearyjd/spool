@@ -252,6 +252,25 @@ def test_symlinked_lock_file_is_refused_and_left_alone(tmp_path):
     assert target.read_text() == "keep me"
 
 
+def test_a_hard_linked_lock_file_is_refused_and_left_alone(tmp_path):
+    master = tmp_path / "seg-001.wav"
+    master.write_bytes(b"a master")
+    os.link(master, tmp_path / LOCK_FILE)
+    with pytest.raises(OSError, match="hard link"):
+        RecordingLock.acquire(tmp_path)
+    with pytest.raises(OSError, match="hard link"):
+        active_take(tmp_path)
+    assert master.read_bytes() == b"a master"
+
+
+def test_a_lock_file_that_is_a_fifo_is_refused_without_waiting(tmp_path, deadline):
+    os.mkfifo(tmp_path / LOCK_FILE)
+    with pytest.raises(OSError, match="not a regular file"):
+        active_take(tmp_path)
+    with pytest.raises(OSError, match="not a regular file"):
+        RecordingLock.acquire(tmp_path)
+
+
 def test_library_inside_a_checkout_is_refused(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "spool"\n')

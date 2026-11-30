@@ -1,7 +1,8 @@
-"""Writes that are atomic and survive a power cut."""
+"""Writes that are atomic and survive a power cut, and careful opening."""
 
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -14,6 +15,27 @@ def fsync_dir(path: Path, fsync: Callable[[int], object] | None = None) -> None:
         (fsync or os.fsync)(descriptor)
     finally:
         os.close(descriptor)
+
+
+def open_own_file(path: str | Path, flags: int) -> int:
+    """Open a file that only Spool writes, refusing what could be something else.
+
+    A link, symbolic or hard, could lead to a master, and a FIFO could keep the
+    caller waiting for ever. Raises OSError; the caller closes the descriptor.
+    """
+    # O_NONBLOCK: opening a FIFO must return, so that it can be refused.
+    descriptor = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
+    try:
+        found = os.fstat(descriptor)
+        if not stat.S_ISREG(found.st_mode) or found.st_nlink > 1:
+            raise OSError(
+                f"{path} is not used: it is not a regular file, or it has "
+                "another hard link"
+            )
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def encode_json(data: dict) -> bytes:

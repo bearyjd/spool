@@ -12,6 +12,7 @@ import itertools
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import threading
 from collections.abc import Callable, Iterator, Mapping
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+DEADLINE_S = 10
 FFMPEG = "ffmpeg"
 BLOCKED_PROGRAMS = frozenset(
     {
@@ -147,3 +149,18 @@ def forbid_real_programs(monkeypatch, tmp_path):
         if name == "system" or name.startswith(("exec", "posix_spawn")):
             refused = _refuse(name, getattr(os, name), checked)
             monkeypatch.setattr(os, name, refused)
+
+
+@pytest.fixture
+def deadline():
+    """Fail, rather than hang, a test that blocks for good (on a FIFO, say)."""
+
+    def expired(number, frame):
+        pytest.fail(f"still blocked after {DEADLINE_S} s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    # Again every second after that: clean-up may block on the same thing.
+    signal.setitimer(signal.ITIMER_REAL, DEADLINE_S, 1)
+    yield
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)

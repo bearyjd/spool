@@ -455,6 +455,62 @@ def test_a_log_that_is_a_link_is_not_followed(rig):
     assert target.read_text() == "mine"
 
 
+def unplug_in_take(rig):
+    def drop():
+        raise StreamLost("unplugged")
+
+    at_read(rig, TAKE, 8, drop)
+
+
+def test_a_take_log_that_is_a_hard_link_is_left_alone(rig, caplog):
+    master = rig.library / "seg-001.wav"
+    master.write_bytes(b"a master")
+    (rig.tape / "logs").mkdir()
+    os.link(master, rig.tape / "logs" / "take-01.log")
+    unplug_in_take(rig)
+    assert rig.record() == 0
+    assert master.read_bytes() == b"a master"
+    assert "take log" in caplog.text
+
+
+@pytest.mark.parametrize("read", [False, True], ids=["unread", "read"])
+@pytest.mark.parametrize("name", ["002/logs/take-01.log", "spool.log"])
+def test_a_log_that_is_a_fifo_is_neither_waited_for_nor_written(
+    rig, deadline, name, read
+):
+    (rig.tape / "logs").mkdir()
+    os.mkfifo(rig.library / name)
+    reader = os.open(rig.library / name, os.O_RDONLY | os.O_NONBLOCK) if read else None
+
+    def unplug():
+        logging.getLogger("spool.test").warning("something odd")
+        raise StreamLost("unplugged")
+
+    at_read(rig, TAKE, 8, unplug)
+    try:
+        assert rig.record() == 0
+        assert [n.kind for n in rig.alerts][:2] == ["disconnected", "resumed"]
+        if reader is not None:
+            assert os.read(reader, 1024) == b""  # nothing was ever written
+    finally:
+        if reader is not None:
+            os.close(reader)
+
+
+@pytest.mark.parametrize("make", [os.link, None], ids=["hard link", "fifo"])
+def test_a_lock_file_that_is_not_spools_own_refuses_to_record(rig, deadline, make):
+    master = rig.library / "seg-001.wav"
+    master.write_bytes(b"a master")
+    lock_file = rig.library / ".record.lock"
+    if make is None:
+        os.mkfifo(lock_file)
+    else:
+        make(master, lock_file)
+    assert rig.record() == 1
+    assert ".record.lock" in rig.said() and rig.takes() == []
+    assert master.read_bytes() == b"a master"
+
+
 def test_logs_that_cannot_be_made_refuse_before_the_take(rig):
     (rig.tape / "logs").write_text("mine")
     assert rig.record() == 1

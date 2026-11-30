@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
+from spool.fsutil import open_own_file
 from spool.library import library_folders, safe_path
 from spool.limits import LOCK_POLL_S, LOCK_RETRY_S
 from spool.take import TAKES_FOLDER, take_folder_name
@@ -40,8 +41,8 @@ def _identity(folder: Path) -> tuple[int, int]:
 
 
 def _open(root: Path, flags: int) -> int:
-    # O_NOFOLLOW: the file is emptied, so it must never be a link to another.
-    return os.open(safe_path(root) / LOCK_FILE, flags | os.O_NOFOLLOW, 0o666)
+    # The file is emptied, so it must never be another file under this name.
+    return open_own_file(safe_path(root) / LOCK_FILE, flags)
 
 
 def _try_lock(descriptor: int, kind: int) -> bool:
