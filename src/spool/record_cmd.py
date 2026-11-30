@@ -24,10 +24,10 @@ from pathlib import Path
 from typing import TextIO
 
 from spool import alerts, awake
-from spool.audio.base import Identity, Mixer, Player, SourceError, Stream
+from spool.audio.base import Identity, Mixer, Player, PlayerBusy, SourceError, Stream
 from spool.calibrate import CalibrationResult, calibrate
 from spool.card import load_card
-from spool.faults import close_stream
+from spool.faults import busy, close_stream
 from spool.fsutil import open_own_file
 from spool.library import LibraryError, is_managed_tape, safe_path, tape_dir
 from spool.limits import RATE, Limits, cap_seconds
@@ -309,7 +309,10 @@ def _calibrate(session: _Session, identity: Identity) -> _Level:
         "Play a loud passage from whichever side is loaded, then press Enter."
     )
     session.stop.check()
-    stream = session.player.open(identity)
+    try:
+        stream = session.player.open(identity)
+    except PlayerBusy as error:
+        raise Refused(busy(error).message) from error
     try:
         if not stream.identity.same_player(identity):
             raise Refused("the audio stream is not from the expected player")

@@ -157,6 +157,7 @@ def test_player_busy_at_calibration_leaves_mixer_untouched(rig):
     rig.player.open_errors[CALIBRATION] = PlayerBusy("held elsewhere")
     assert rig.record() == 1
     assert rig.mixer.calls == [] and rig.takes() == []
+    assert "the player is in use by another program: held elsewhere" in rig.said()
 
 
 def test_another_player_at_calibration_is_refused(rig):
