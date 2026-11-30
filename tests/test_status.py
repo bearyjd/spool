@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from takes import (
     NESTING_DEPTHS,
@@ -10,6 +12,7 @@ from takes import (
 )
 
 from spool import status as status_module
+from spool.cli import main
 from spool.limits import RATE
 from spool.lock import RecordingLock
 from spool.notice import Notice
@@ -303,3 +306,21 @@ def test_status_reports_leftover_partial_imports_and_keeps_them(tmp_path):
     assert step_of(text, "003") == "no take"
     assert text.count("unfinished import") == 3
     assert snapshot(tmp_path) == before
+
+
+def test_status_with_a_fifo_for_a_lock_file_reports_and_recovers_nothing(
+    tmp_path, monkeypatch, capsys, deadline
+):
+    library = tmp_path / "tapes"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # no real configuration
+    monkeypatch.setenv("SPOOL_LIBRARY", str(library))
+    folder = dead_take(make_tape(library))
+    os.mkfifo(library / ".record.lock")
+    before = snapshot(folder)
+
+    assert main(["status"]) == 0
+
+    said = "".join(capsys.readouterr())
+    assert "tape 002 take 01 was not recovered" in said
+    assert ".record.lock is not used: it is not a regular file" in said
+    assert snapshot(folder) == before  # whether it is live cannot be judged
