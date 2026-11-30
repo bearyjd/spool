@@ -3,13 +3,15 @@
 The audio is measured a window at a time and the volume moved until the highest
 raw sample lies between ``Limits.target_low_db`` and ``Limits.target_high_db``
 without clipping. A calibration that cannot get there is a failed result, which
-says why.
+says why. One that ends with nothing to hear also puts the volume back.
 """
 
 import math
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+
+import numpy as np
 
 from spool.audio.base import Identity, Mixer, SourceError, Stream, StreamLost
 from spool.faults import DRAIN_LIMIT_S, READ_TIMEOUT_S
@@ -24,10 +26,11 @@ from spool.levels import (
     to_frames,
 )
 from spool.limits import BYTES_PER_FRAME, RATE, Limits
-from spool.monitor import CHANNEL_NAMES
+from spool.monitor import Monitor
 
 SETTLE_S = 0.5  # audio discarded after the volume changes
 CLIP_STEP_DB = 3.0  # how far clipping audio lowers the volume
+NO_AUDIO = "no audio was heard; check that the tape is playing"
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,7 @@ class _Window:
     peak_db: float
     channel_rms_db: tuple[float, float]
     clipped: bool
+    silent: bool  # neither channel holds a signal
     lost: tuple[str, ...]  # one problem for each channel with no signal
 
 
@@ -98,19 +102,27 @@ def _collect(
     return b"".join(chunks)[:size]
 
 
+def _lost_channels(frames: np.ndarray, limits: Limits) -> tuple[str, ...]:
+    """The channels that the monitor of a take would report as lost.
+
+    In a window shorter than ``dead_s``, every whole block has to count.
+    """
+    blocks = len(frames) // round(limits.block_s * RATE)
+    dead_s = min(limits.dead_s, blocks * limits.block_s)
+    notices = Monitor(replace(limits, dead_s=dead_s)).feed(frames)
+    lost = (notice.message for notice in notices if notice.kind == "channel_lost")
+    return tuple(dict.fromkeys(lost))  # once each, however often it was lost
+
+
 def _measure(pcm: bytes, limits: Limits) -> _Window:
     """Peak and clipping on the raw samples, channel levels above the high-pass."""
     frames = to_frames(pcm)
     filtered = HighPass(limits.highpass_hz)(frames / FULL_SCALE)
     levels = (rms_db(filtered[:, 0]), rms_db(filtered[:, 1]))  # left, right
-    lost = tuple(
-        f"no signal on the {name} channel"
-        for channel, name in enumerate(CHANNEL_NAMES)
-        if (levels[channel] < limits.dead_db or not frames[:, channel].any())
-        and levels[1 - channel] > limits.live_db
-    )
     clipped = has_full_scale(frames) or flat_topped(frames, limits)
-    return _Window(peak_db(frames), levels, clipped, lost)
+    silent = max(levels) < limits.first_audio_db
+    lost = _lost_channels(frames, limits)
+    return _Window(peak_db(frames), levels, clipped, silent, lost)
 
 
 def _next_window(
@@ -193,51 +205,74 @@ def _failed(
     return replace(result, problems=(problem, *window.lost))
 
 
+def _heard_nothing(
+    mixer: Mixer,
+    identity: Identity,
+    start_db: float,
+    result: CalibrationResult,
+    failures: tuple[str, ...],
+    limits: Limits,
+) -> CalibrationResult:
+    """Fail a calibration that ended in silence, with the volume as it began.
+
+    Silence raises the volume as far as it goes, which no take should start at.
+    """
+    gain_db, wrong = result.gain_db, None
+    if gain_db != start_db:
+        try:
+            gain_db, wrong = _change_gain(mixer, identity, start_db, limits)
+        except (SourceError, OSError) as error:
+            wrong = f"the input volume could not be put back to {start_db:.1f} dB"
+            wrong = f"{wrong}: {error}"
+    problems = (NO_AUDIO, *failures, *((wrong,) if wrong else ()))
+    return replace(result, ok=False, gain_db=gain_db, problems=problems)
+
+
 def _rounds(
     stream: Stream,
     mixer: Mixer,
     limits: Limits,
+    start: CalibrationResult,
     window_s: float,
     max_rounds: int,
     now: Callable[[], float],
-) -> Iterator[CalibrationResult]:
-    """The result so far after each thing learnt; the last one is the outcome."""
+) -> Iterator[tuple[CalibrationResult, _Window]]:
+    """Each result after the one at the ``start``, with the last window measured."""
     identity = stream.identity
-    result = replace(_NOTHING, gain_db=_read_gain(mixer, identity))
-    yield result
     bounds = mixer.range_db(identity)
-    settle_s, has_clipped = 0.0, False
+    result, settle_s, has_clipped = start, 0.0, False
     for number in range(1, max_rounds + 1):
         window = _next_window(stream, settle_s, window_s, limits, now)
         levels = window.channel_rms_db
         result = replace(result, peak_db=window.peak_db, channel_rms_db=levels)
-        yield result
+        yield result, window
         found = _read_gain(mixer, identity)
         if not _near(found, result.gain_db, limits):
             changed = "the input volume changed during the measurement"
-            yield _failed(replace(result, gain_db=found), window, changed)
+            yield _failed(replace(result, gain_db=found), window, changed), window
             return
         problem = _level_problem(window, limits)
         if problem is None:
-            yield replace(result, ok=not window.lost, problems=window.lost)
+            yield replace(result, ok=not window.lost, problems=window.lost), window
             return
         has_clipped = has_clipped or window.clipped
         previous = result.gain_db
         wanted = _wanted_gain(previous, window, bounds, limits)
         if wanted == previous:
-            yield _failed(result, window, _stuck(problem, previous, window.clipped))
+            stuck = _stuck(problem, previous, window.clipped)
+            yield _failed(result, window, stuck), window
             return
         if number == max_rounds:  # a change now would never be measured
             spent = _out_of_rounds(problem, max_rounds, has_clipped)
-            yield _failed(result, window, spent)
+            yield _failed(result, window, spent), window
             return
         found, wrong = _change_gain(mixer, identity, wanted, limits)
         result = replace(result, gain_db=found)
-        yield result
+        yield result, window
         if wrong is None and found == previous:  # it stops short of its stated range
             wrong = _stuck(problem, found, window.clipped)
         if wrong is not None:
-            yield _failed(result, window, wrong)
+            yield _failed(result, window, wrong), window
             return
         settle_s = SETTLE_S
 
@@ -253,16 +288,26 @@ def calibrate(
 ) -> CalibrationResult:
     """Set the volume of the stream's player for the loud passage now playing.
 
-    A moved, lost or stalled stream and a failing mixer give a failed result, and
-    the volume is not changed again. The caller keeps the stream and closes it.
+    A moved, lost or stalled stream and a failing mixer give a failed result and
+    end the search for a level. However calibration ends, if the last window
+    measured held no signal it has failed, and the volume is put back to where it
+    began. The caller keeps the stream and closes it.
     """
-    if window_s <= 0 or max_rounds < 1:
-        raise ValueError("calibration needs a window and at least one round")
-    result = _NOTHING
+    if window_s < limits.block_s or max_rounds < 1:
+        raise ValueError("calibration needs a block of audio and at least one round")
+    identity = stream.identity
+    start = result = _NOTHING
+    window = None
+    failures: tuple[str, ...] = ()
     try:
-        for result in _rounds(stream, mixer, limits, window_s, max_rounds, now):
+        start = result = replace(_NOTHING, gain_db=_read_gain(mixer, identity))
+        for result, window in _rounds(
+            stream, mixer, limits, start, window_s, max_rounds, now
+        ):
             pass
     except (SourceError, OSError) as error:
-        problem = f"calibration could not finish: {error}"
-        return replace(result, problems=(problem,))
-    return result
+        failures = (f"calibration could not finish: {error}",)
+        result = replace(result, problems=failures)
+    if window is None or not window.silent:
+        return result
+    return _heard_nothing(mixer, identity, start.gain_db, result, failures, limits)

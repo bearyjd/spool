@@ -1,5 +1,6 @@
 import dataclasses
 import math
+from collections.abc import Container
 
 import numpy as np
 import pytest
@@ -105,8 +106,8 @@ class Bench:
         self.stream = GainStream(self.mixer, self.clock, **levels)
 
     def run(self, **options: object) -> CalibrationResult:
-        options = {"window_s": WINDOW_S, "now": self.clock} | options
-        return calibrate(self.stream, self.mixer, LIMITS, **options)
+        defaults = {"limits": LIMITS, "window_s": WINDOW_S, "now": self.clock}
+        return calibrate(self.stream, self.mixer, **(defaults | options))
 
     def sets(self) -> list[float]:
         return [call[2] for call in self.mixer.calls if call[0] == "set_db"]
@@ -120,6 +121,18 @@ def only_problem(result: CalibrationResult) -> str:
     assert not result.ok
     assert len(result.problems) == 1, result.problems
     return result.problems[0]
+
+
+def play(bench: Bench, levels: tuple[float, float], during: Container[int]) -> None:
+    """Play the channels at ``levels`` during the given timed reads of 0.25 s."""
+    tone = bench.stream.tone
+    usual = bench.stream.levels
+
+    def played(seconds: float) -> bytes:
+        bench.stream.levels = levels if bench.stream.reads in during else usual
+        return tone(seconds)
+
+    bench.stream.tone = played
 
 
 def test_lowers_gain_into_target():
@@ -254,10 +267,154 @@ def test_a_failed_level_also_reports_the_dead_channel():
     assert result.problems[1] == "no signal on the right channel"
 
 
-def test_exact_silence_fails_as_too_quiet_with_finite_levels():
+@pytest.mark.parametrize("right", [SILENT, -85.0])
+def test_a_channel_that_drops_out_part_way_fails(right):
+    bench = Bench(left_db=-7.5)
+    play(bench, (-7.5, right), during=range(2, 5))  # live 0.25 s, dead 0.75 s
+    limits = dataclasses.replace(LIMITS, dead_s=0.5)
+    result = bench.run(limits=limits, window_s=1.0)
+    assert only_problem(result) == "no signal on the right channel"
+
+
+def test_a_dropout_shorter_than_dead_s_passes():
+    bench = Bench(left_db=-7.5)
+    play(bench, (-7.5, SILENT), during=[4])
+    limits = dataclasses.replace(LIMITS, dead_s=0.5)
+    result = bench.run(limits=limits, window_s=1.0)
+    assert result.ok, result.problems
+
+
+def test_a_channel_lost_twice_in_a_window_is_reported_once():
+    bench = Bench(left_db=-7.5)
+    play(bench, (-7.5, SILENT), during=[1, 3])
+    limits = dataclasses.replace(LIMITS, dead_s=0.25)
+    result = bench.run(limits=limits, window_s=1.0)
+    assert only_problem(result) == "no signal on the right channel"
+
+
+def test_a_short_window_needs_the_channel_dead_all_through():
+    bench = Bench(left_db=-7.5)
+    play(bench, (-7.5, SILENT), during=[2])
+    result = bench.run()
+    assert result.ok, result.problems
+
+
+def test_a_window_ending_part_way_through_a_block_finds_a_dead_channel():
+    result = Bench(left_db=-7.5, right_db=SILENT).run(window_s=0.6)
+    assert only_problem(result) == "no signal on the right channel"
+
+
+def no_audio(result: CalibrationResult) -> bool:
+    return not result.ok and result.problems[0].startswith("no audio was heard")
+
+
+@pytest.mark.parametrize("level", [SILENT, -85.0])
+def test_hearing_nothing_fails_and_puts_the_volume_back(level):
+    bench = Bench(left_db=level)
+    result = bench.run()
+    assert no_audio(result) and len(result.problems) == 1, result.problems
+    assert bench.sets() == [12.0, 0.0]  # raised while listening, then restored
+    assert result.gain_db == bench.mixer.db == 0.0
+
+
+def test_exact_silence_is_reported_with_finite_levels():
     result = Bench(left_db=SILENT).run()
-    assert "below the target" in only_problem(result)
     assert result.peak_db == -120.0 and result.channel_rms_db == (-120.0, -120.0)
+
+
+def test_the_volume_put_back_is_the_one_found_at_the_start():
+    bench = Bench(left_db=SILENT)
+    bench.mixer.db = 3.0
+    result = bench.run()
+    assert no_audio(result)
+    assert bench.sets() == [12.0, 3.0] and result.gain_db == 3.0
+
+
+def test_the_volume_put_back_is_reported_as_read_back():
+    bench = Bench(FakeMixer(offset_db=0.5), left_db=SILENT)
+    result = bench.run()
+    assert no_audio(result) and len(result.problems) == 1, result.problems
+    assert bench.sets()[-1] == 0.5
+    assert result.gain_db == 1.0
+
+
+def test_hearing_nothing_without_a_change_sets_nothing():
+    bench = Bench(left_db=SILENT)
+    result = bench.run(max_rounds=1)
+    assert no_audio(result) and bench.sets() == []
+
+
+def test_audio_that_stops_puts_the_volume_back_to_the_start():
+    bench = Bench(left_db=-16.0)
+    play(bench, (SILENT, SILENT), during=range(3, 100))
+    result = bench.run()
+    assert no_audio(result)
+    assert bench.sets() == pytest.approx([8.5, 12.0, 0.0], abs=0.05)
+    assert result.gain_db == 0.0
+
+
+def test_audio_that_starts_after_a_silent_round_is_calibrated():
+    bench = Bench(left_db=-16.0)
+    play(bench, (SILENT, SILENT), during=[1, 2])
+    result = bench.run()
+    assert result.ok, result.problems
+    assert bench.sets() == pytest.approx([12.0, 8.5], abs=0.05)
+
+
+def test_a_click_in_silence_is_not_a_level():
+    bench = Bench(left_db=SILENT)
+    tone = bench.stream.tone
+
+    def clicking(seconds: float) -> bytes:
+        pcm = np.frombuffer(tone(seconds), "<i2").copy()
+        if bench.stream.reads == 1:
+            pcm[100] = round(amplitude(-8.5))
+        return pcm.tobytes()
+
+    bench.stream.tone = clicking
+    result = bench.run(window_s=1.5)
+    assert in_target(result.peak_db)
+    assert no_audio(result) and bench.sets() == []
+
+
+def test_a_fault_after_a_silent_window_also_puts_the_volume_back():
+    bench = Bench(left_db=SILENT)
+    bench.stream.after[3] = StreamLost("it was unplugged")
+    result = bench.run()
+    assert no_audio(result) and len(result.problems) == 2, result.problems
+    assert "it was unplugged" in result.problems[1]
+    assert bench.sets() == [12.0, 0.0] and result.gain_db == 0.0
+
+
+class SecondSetFails(FakeMixer):
+    """Takes one change, then raises ``failure``, or ignores the rest."""
+
+    def __init__(self, failure: Exception | None) -> None:
+        super().__init__()
+        self.failure = failure
+
+    def set_db(self, identity: Identity, db: float) -> None:
+        if not any(call[0] == "set_db" for call in self.calls):
+            super().set_db(identity, db)
+            return
+        self._call("set_db", identity, db)
+        if self.failure:
+            raise self.failure
+
+
+@pytest.mark.parametrize(
+    ("failure", "words"),
+    [
+        (OSError("mixer gone"), "could not be put back to 0.0 dB: mixer gone"),
+        (None, "reads back as 12.0 dB, not 0.0 dB"),
+    ],
+)
+def test_a_volume_that_cannot_be_put_back_is_reported(failure, words):
+    bench = Bench(SecondSetFails(failure), left_db=SILENT)
+    result = bench.run()
+    assert no_audio(result) and len(result.problems) == 2, result.problems
+    assert words in result.problems[1]
+    assert result.gain_db == 12.0
 
 
 def test_quiet_healthy_channel_passes():
@@ -419,7 +576,9 @@ def test_a_failing_mixer_gives_a_failed_result(error):
     assert bench.stream.reads == 0
 
 
-@pytest.mark.parametrize("options", [{"window_s": 0.0}, {"max_rounds": 0}])
+@pytest.mark.parametrize(
+    "options", [{"window_s": 0.0}, {"window_s": 0.2}, {"max_rounds": 0}]
+)
 def test_a_calibration_that_could_measure_nothing_is_refused(options):
     bench = Bench()
     with pytest.raises(ValueError):
