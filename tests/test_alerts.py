@@ -42,6 +42,21 @@ from spool.notice import Notice
 alert = Alerter(sys.stdout, lambda argv: None, in_container=False)
 alert(Notice("disk_low", 1.0, "x" * 1_000_000))
 """
+# Alerts that output while it holds a partial line, says the call returned, and
+# ends without the exit flush, which would wait on the full pipe.
+BUFFERED = """
+import os
+import sys
+
+from spool.alerts import Alerter
+from spool.notice import Notice
+
+alert = Alerter(sys.stdout, lambda argv: None, in_container=False)
+sys.stdout.write("progress ")
+alert(Notice("disk_low", 1.0, "the disk is running out"))
+os.write(2, b"returned")
+os._exit(0)
+"""
 
 
 class Broken(io.StringIO):
@@ -179,7 +194,39 @@ def test_a_stuck_write_does_not_change_how_the_program_ends():
     assert child.returncode == 0, child.stderr.decode(errors="replace")
 
 
-def test_alert_to_a_file_follows_earlier_output_and_is_written_whole(
+def _fill(fd: int) -> None:
+    """Leave no room in the pipe, so the next blocking write to it waits."""
+    os.set_blocking(fd, False)
+    for size in (65536, 1):
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(fd, b"x" * size)
+    os.set_blocking(fd, True)  # the child shares this setting
+
+
+def test_alert_returns_with_buffered_output_and_a_full_pipe():
+    env = {**os.environ, "PYTHONPATH": str(SOURCES)}
+    env.pop("PYTHONUNBUFFERED", None)  # the partial line has to stay buffered
+    unread, write_end = os.pipe()  # kept open and never read
+    try:
+        _fill(write_end)
+        child = subprocess.run(
+            [sys.executable, "-c", BUFFERED],
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+    finally:
+        os.close(write_end)
+        os.close(unread)
+
+    assert child.returncode == 0, child.stderr.decode(errors="replace")
+    assert child.stderr == b"returned"
+
+
+def test_alert_to_a_file_is_written_whole_ahead_of_buffered_output(
     tmp_path, monkeypatch
 ):
     write = os.write
@@ -192,7 +239,8 @@ def test_alert_to_a_file_follows_earlier_output_and_is_written_whole(
         Alerter(out, lambda argv: None, False)(Notice("resumed", 1.0, "caf\u00e9"))
         _join_new_threads(before)
 
-    assert path.read_text() == "before\nALERT 0:00:01  caf?\n"
+    # The stream is not flushed for an alert, and nothing in it is lost.
+    assert path.read_text() == "ALERT 0:00:01  caf?\nbefore\n"
 
 
 def test_alert_never_raises_when_the_pipe_is_broken(caplog):

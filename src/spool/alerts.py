@@ -119,15 +119,14 @@ class Alerter:
         """What the thread runs to write ``text``.
 
         A real file is written below the stream: a thread still stuck inside the
-        stream at exit holds its lock, and the interpreter then aborts.
+        stream at exit holds its lock, and the interpreter then aborts. Nor is the
+        stream flushed first, as a flush can wait on the terminal for ever: the
+        line may appear ahead of output still in the stream's buffer.
         """
         try:
             fd = self._out.fileno()
         except (AttributeError, OSError, ValueError):  # no file behind the stream
             return partial(self._write_stream, text)
-        # Earlier output comes first. This waits for the terminal only if other
-        # code left output in the stream's buffer.
-        self._write(self._out.flush)
         encoding = getattr(self._out, "encoding", None) or "utf-8"
         return partial(_write_all, fd, text.encode(encoding, errors="replace"))
 
