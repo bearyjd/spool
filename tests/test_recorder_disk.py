@@ -342,7 +342,7 @@ def test_enospc_while_closing_segment(tmp_path):
     )
     assert (record.status, record.stop_reason) == ("interrupted", "owner")
     assert kinds(notices) == ["disk_full", "interrupted"]
-    assert record.flags == ("possibly_truncated",)
+    assert record.flags == ("possibly_truncated", "no_programme")
     assert "could not be synced" in notices[1].message
     assert record.segments[0].frames == frames(audio) and audio_of(take_dir) == audio
     assert not (take_dir / RESERVE).exists() and load_take(take_dir) == record
@@ -369,11 +369,12 @@ def test_enospc_every_time_the_segment_closes_leaves_it_for_recovery(tmp_path):
         fsync=sync_failing(99),
     )
     assert (record.status, record.stop_reason) == ("recording", None)
-    assert kinds(notices) == ["disk_full", "interrupted"] and record.flags == ()
+    assert kinds(notices) == ["disk_full", "interrupted"]
+    assert record.flags == ("no_programme",)
     assert not (take_dir / RESERVE).exists() and load_take(take_dir) == record
     [(_, recovered)] = reconcile(tmp_path)
     assert recovered.segments[0].frames == frames(FIRST)
-    assert recovered.flags == ("possibly_truncated",)
+    assert recovered.flags == ("no_programme", "possibly_truncated")
 
 
 def test_a_close_that_raises_something_unexpected_once_is_tried_again(
@@ -459,7 +460,7 @@ def test_enospc_while_saving_final_state(tmp_path):
     record, notices, take_dir = run(tmp_path, [Audio(FIRST)], save=saves)
     assert (record.status, record.stop_reason) == ("interrupted", "owner")
     assert kinds(notices) == ["disk_full"] and record.notices == tuple(notices)
-    assert record.flags == ("possibly_truncated",)
+    assert record.flags == ("no_programme", "possibly_truncated")
     assert saves.reserve_held[-2:] == [False, False]  # freed, then tried again
     assert audio_of(take_dir) == FIRST and load_take(take_dir) == record
 

@@ -45,6 +45,7 @@ from spool.repeat import RepeatDetector, RepeatParams
 from spool.take import (
     Segment,
     TakeRecord,
+    add_flag,
     add_notice,
     finish,
     load_take,
@@ -565,6 +566,8 @@ class _Capture:
         record = self._finished(end.reason) if finished else self._record
         for notice in notices:
             record = add_notice(record, notice)
+        if self._monitor.heard_no_programme:
+            record = add_flag(record, "no_programme")
         try:
             self._deps.save(self._take_dir, record)
         except Exception as error:  # noqa: BLE001 - whatever it is, try again

@@ -98,6 +98,7 @@ class Monitor:
         self._flat_end = 0  # frames fed up to the end of the latest flat top
         self._loud_blocks = 0  # in a row, up to the latest block
         self._heard = False
+        self._programme = False  # first audio by its loudness, never confirmed
         self._sound_blocks = 0  # loud for longer than a click, since a silence
         self._clipping = _Episode()
         self._unclipped_blocks = 0  # in a row
@@ -111,6 +112,14 @@ class Monitor:
     @property
     def has_first_audio(self) -> bool:
         return self._heard
+
+    @property
+    def heard_no_programme(self) -> bool:
+        """Whether audio was measured and none of it counted as first audio.
+
+        Only loudness counts here: ``confirm_play`` does not.
+        """
+        return self._frames_done > 0 and not self._programme
 
     def confirm_play(self) -> None:
         """The owner says the tape is playing, whether or not it was heard."""
@@ -215,6 +224,7 @@ class Monitor:
         loud = loudest_db > limits.first_audio_db
         self._loud_blocks = self._loud_blocks + 1 if loud else 0
         needed = _blocks_in(limits.first_audio_s, limits)
+        self._programme = self._programme or self._loud_blocks >= needed
         if not self._heard:
             self._heard = self._loud_blocks >= needed
             return []

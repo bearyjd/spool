@@ -69,7 +69,7 @@ def test_owner_stop_completes_with_exact_audio(tmp_path):
     [segment] = record.segments
     assert (segment.file, segment.gap_before_s) == ("seg-001.wav", 0.0)
     assert segment.frames == len(first + second) // BYTES_PER_FRAME
-    assert notices == [] and record.flags == ()
+    assert notices == [] and record.flags == ("no_programme",)
     assert [stream.closed for stream in player.streams] == [True]
     assert_saved(take_dir, record)
 
@@ -176,6 +176,8 @@ def test_enter_confirms_play_and_starts_cap(tmp_path):
     assert (record.status, record.stop_reason) == ("complete", "cap")
     assert clock() == 3.0 and record.segments[0].frames == 3 * RATE
     assert kinds(notices) == ["cap_reached"]
+    # Confirming play is not hearing it.
+    assert record.flags == ("possibly_truncated", "no_programme")
 
 
 def test_waiting_does_not_count_against_cap(tmp_path):
@@ -231,7 +233,8 @@ def test_clipping_keeps_recording_and_flags(tmp_path):
     audio = tone(-20, 0.5) + tone(0, 0.5) + tone(-20, 0.5)
     record, notices, take_dir = harness(tmp_path, [Audio(audio)])
     assert (record.status, record.stop_reason) == ("complete", "owner")
-    assert record.flags == ("clipping",) and kinds(notices) == ["clipping"]
+    assert record.flags == ("clipping", "no_programme")
+    assert kinds(notices) == ["clipping"]
     assert recorded(take_dir) == audio
     assert_saved(take_dir, record)
 
@@ -395,7 +398,8 @@ def test_audio_queued_before_the_gain_is_verified_is_discarded(tmp_path):
     )
     assert recorded(take_dir) == audio
     assert record.segments[0].frames == len(audio) // BYTES_PER_FRAME
-    assert record.status == "complete" and notices == [] and record.flags == ()
+    assert record.status == "complete" and notices == []
+    assert record.flags == ("no_programme",)
     reads = [entry[1] for entry in log if entry[0] == "read"]
     assert reads == [0] * 5 + [0.25] * 2  # four queued chunks, then none left
     assert [entry[0] for entry in log[:3]] == ["open", "set_db", "get_db"]
@@ -655,7 +659,7 @@ def test_clipping_in_the_last_partial_block_flags_the_take(tmp_path):
     first, tail = tone(-12, 0.5), clipped_at_the_end(0.1)
     record, notices, take_dir = harness(tmp_path, [Audio(first), Audio(tail)])
     assert (record.status, record.stop_reason) == ("complete", "owner")
-    assert record.flags == ("clipping",)
+    assert record.flags == ("clipping", "no_programme")
     assert kinds(notices) == ["clipping"] and record.notices == tuple(notices)
     assert notices[0].at_s == pytest.approx(0.6)
     assert recorded(take_dir) == first + tail

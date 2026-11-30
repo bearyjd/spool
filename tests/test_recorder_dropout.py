@@ -153,7 +153,7 @@ def test_a_stop_as_delayed_audio_starts_to_arrive_is_not_a_dropout(tmp_path):
     # The empty reads came before the audio, so they say nothing about the rest.
     script = [Audio(HALF), Stall(2.5), Late(tone(-12, 0.25))]
     record, notices, _ = harness(tmp_path, script, limits=Limits())
-    assert notices == [] and record.flags == ()
+    assert notices == [] and record.flags == ("no_programme",)
 
 
 def test_late_audio_does_not_use_up_the_notice_for_a_later_loss(tmp_path):

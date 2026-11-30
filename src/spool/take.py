@@ -28,7 +28,7 @@ STOP_REASONS = COMPLETE_REASONS + INTERRUPTED_REASONS
 TRUNCATING_REASONS = ("cap", "disconnect", "stall", "moved", "disk_full", "killed")
 FLAGS = (
     "possibly_truncated", "gap", "clipping", "channel_lost", "overrun",
-    "gain_changed", "calibration_override", "possible_dropout",
+    "gain_changed", "calibration_override", "possible_dropout", "no_programme",
 )  # fmt: skip
 NOTICE_FLAGS = {
     "clipping": "clipping",

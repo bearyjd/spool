@@ -76,7 +76,7 @@ def test_player_returning_resumes_new_segment(tmp_path):
     assert record.segments[1].gap_before_s == pytest.approx(3.0)  # the outage
     assert kinds(notices) == ["disconnected", "resumed"]
     assert [notice.at_s for notice in notices] == [0.5, 0.5]
-    assert record.flags == ("gap",) and load_take(take_dir) == record
+    assert record.flags == ("gap", "no_programme") and load_take(take_dir) == record
 
 
 def test_the_first_segment_is_closed_and_saved_before_the_wait(tmp_path):
@@ -102,7 +102,7 @@ def test_player_not_returning_ends_interrupted(tmp_path):
     assert (record.status, record.stop_reason) == ("interrupted", "disconnect")
     assert clock() == pytest.approx(0.5 + 300.0)
     assert kinds(notices) == ["disconnected", "interrupted"]
-    assert record.flags == ("possibly_truncated",)
+    assert record.flags == ("possibly_truncated", "no_programme")
     assert len(record.segments) == 1 and segment_audio(take_dir, 1) == FIRST
     assert load_take(take_dir) == record
 
@@ -142,7 +142,7 @@ def test_stall_alerts_after_deadline_and_recovers(tmp_path):
     assert segment_audio(take_dir, 1) == FIRST
     assert segment_audio(take_dir, 2) == SECOND
     assert record.segments[1].gap_before_s == pytest.approx(2.5)  # the stall
-    assert record.flags == ("gap",)
+    assert record.flags == ("gap", "no_programme")
 
 
 def test_a_pause_shorter_than_the_deadline_is_no_stall(tmp_path):
@@ -167,7 +167,7 @@ def test_stall_without_recovery_is_interrupted(tmp_path):
     )
     assert (record.status, record.stop_reason) == ("interrupted", "stall")
     assert kinds(notices) == ["no_frames", "interrupted"]
-    assert record.flags == ("possibly_truncated",)
+    assert record.flags == ("possibly_truncated", "no_programme")
     assert segment_audio(take_dir, 1) == FIRST
 
 
@@ -241,7 +241,7 @@ def test_a_stop_during_the_pass_wins_over_moved_and_stall(
     )
     assert (record.status, record.stop_reason) == (status, stop)
     assert kinds(notices) == ([] if stop == "owner" else ["interrupted"])
-    assert record.flags == ()  # not possibly truncated by a fault
+    assert record.flags == ("no_programme",)  # not possibly truncated by a fault
     assert segment_audio(take_dir, 1) == FIRST
 
 
@@ -400,7 +400,7 @@ def test_gain_restored_before_resuming(tmp_path):
         ("read", 0),
     ]
     assert segment_audio(take_dir, 2) == SECOND  # nothing from before the gain
-    assert record.flags == ("gap",)
+    assert record.flags == ("gap", "no_programme")
 
 
 def test_no_gain_is_left_alone_on_resume(tmp_path):
@@ -446,7 +446,7 @@ def test_gain_change_midtake_is_restored_and_flagged(tmp_path):
         show=turned_after(mixer, 0.5),
     )
     assert (record.status, record.stop_reason) == ("complete", "owner")
-    assert mixer.db == -6.0 and record.flags == ("gain_changed",)
+    assert mixer.db == -6.0 and record.flags == ("gain_changed", "no_programme")
     assert kinds(notices) == ["gain_changed"] and "restored" in notices[0].message
     assert notices[0].at_s == 0.5  # at the first check, not at the end
     assert segment_audio(take_dir, 1) == audio
@@ -458,7 +458,8 @@ def test_gain_is_checked_at_segment_end(tmp_path):
         tmp_path, [Audio(FIRST)], mixer=mixer, show=turned_after(mixer, 0.25)
     )
     assert kinds(notices) == ["gain_changed"] and mixer.db == -6.0
-    assert (record.status, record.flags) == ("complete", ("gain_changed",))
+    assert record.status == "complete"
+    assert record.flags == ("gain_changed", "no_programme")
 
 
 def test_a_gain_that_stays_wrong_is_reported_once(tmp_path):
@@ -517,7 +518,7 @@ def test_a_player_the_mixer_lost_midtake_is_waited_for(tmp_path):
 def test_overrun_alerts_and_flags(tmp_path):
     script = [Audio(FIRST), Overrun(), Audio(tone(-12, 2.0))]
     record, notices, _ = run(tmp_path, script, limits=EVERY)
-    assert record.status == "complete" and record.flags == ("overrun",)
+    assert record.status == "complete" and record.flags == ("overrun", "no_programme")
     assert kinds(notices) == ["overrun"] and notices[0].at_s < 2.0
 
 
@@ -525,7 +526,7 @@ def test_overrun_is_found_at_segment_end(tmp_path):
     script = [Audio(FIRST), Overrun(), Audio(SECOND), Lost(), Audio(FIRST)]
     record, notices, _ = run(tmp_path, script)
     assert kinds(notices) == ["overrun", "disconnected", "resumed"]
-    assert record.flags == ("overrun", "gap")
+    assert record.flags == ("overrun", "gap", "no_programme")
 
 
 def test_overruns_before_the_gain_was_verified_are_not_reported(tmp_path):
@@ -541,7 +542,7 @@ def test_an_overrun_after_the_resume_drain_is_reported(tmp_path):
     script = [Audio(FIRST), Lost(), Stall(0.1), Overrun(), Audio(SECOND)]
     record, notices, _ = run(tmp_path, script)
     assert kinds(notices) == ["disconnected", "resumed", "overrun"]
-    assert record.flags == ("gap", "overrun")
+    assert record.flags == ("gap", "overrun", "no_programme")
 
 
 def test_silent_loss_alerts_once_and_flags(tmp_path):
@@ -558,7 +559,8 @@ def test_silent_loss_is_found_at_segment_end(tmp_path):
     # Nothing more arrives, and the stop comes before the stall deadline.
     record, notices, _ = run(tmp_path, [Audio(FIRST), Stall(1.5)], limits=TIGHT)
     assert (record.status, record.stop_reason) == ("complete", "owner")
-    assert kinds(notices) == ["dropout"] and record.flags == ("possible_dropout",)
+    assert kinds(notices) == ["dropout"]
+    assert record.flags == ("possible_dropout", "no_programme")
 
 
 def test_drift_within_tolerance_is_not_a_dropout(tmp_path):
@@ -582,7 +584,7 @@ def test_an_outage_between_segments_is_not_a_dropout(tmp_path):
     script = [Audio(FIRST), Absent(3.0), Audio(tone(-12, 1.0))]
     record, notices, _ = run(tmp_path, script, limits=TIGHT)
     assert kinds(notices) == ["disconnected", "resumed"]
-    assert record.flags == ("gap",)
+    assert record.flags == ("gap", "no_programme")
 
 
 def test_a_stall_is_not_a_dropout(tmp_path):

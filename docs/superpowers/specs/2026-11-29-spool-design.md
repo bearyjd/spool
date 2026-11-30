@@ -162,6 +162,11 @@ picks one in review.
 - The stop reason is saved. A take ended by a cap, an unrecovered stall or
   disconnect, or an automatic rule is flagged "possibly truncated" until the
   owner reviews it.
+- A take whose audio held no programme (hiss only, for example) is flagged
+  "no programme", however it ended; its status and stop reason are unchanged.
+  Programme means what starts the capture cap as "first audio", except that
+  confirming play does not count. All segments count together. A take without
+  audio, or one recovered after a crash, is not judged.
 
 Stopping late is acceptable (extra audio is trimmed in review). Stopping early is
 not.
