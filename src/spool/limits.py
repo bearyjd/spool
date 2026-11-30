@@ -44,6 +44,9 @@ class Limits:
     clip_rearm_s: float = 30.0  # audio without clipping that ends a clipping episode
     click_s: float = 0.75  # loud runs no longer than this, tail included, are clicks
     gain_tolerance_db: float = 1.0  # a gain read-back this close is the gain set
+    # Calibration puts the highest sample of a loud passage within these.
+    target_low_db: float = -9.0
+    target_high_db: float = -6.0
     # Audio short of the clock by more than both together was lost. Provisional:
     # to be tuned from tests on the hardware.
     dropout_tolerance_ppm: float = 500.0  # how far the player's clock may drift
