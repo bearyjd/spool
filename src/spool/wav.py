@@ -24,10 +24,15 @@ HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
 RIFF_OVERHEAD = HEADER.size - 8  # what the RIFF size counts besides the audio
 FMT_BYTES = 16
 PCM_FORMAT = 1
+EXTENSIBLE_FORMAT = 0xFFFE  # the real format is named by a sub-format GUID
+PCM_SUBFORMAT = bytes.fromhex("0100000000001000800000aa00389b71")
+EXTENSIBLE_FMT_BYTES = 40
+SUBFORMAT_OFFSET = 24  # within an extensible "fmt " chunk
 BITS_PER_SAMPLE = BYTES_PER_FRAME // CHANNELS * 8
 MAX_DATA_BYTES = (0xFFFFFFFF - RIFF_OVERHEAD) // BYTES_PER_FRAME * BYTES_PER_FRAME
 
 RIFF_HEADER_BYTES = 12
+FORMAT_TAG = struct.Struct("<H")  # the first field of a "fmt " chunk
 CHUNK_HEADER = struct.Struct("<4sI")
 RATE_FIELDS = struct.Struct("<IIH")  # sample rate, byte rate, block align
 RATE_FIELDS_OFFSET = 4  # within the "fmt " chunk
@@ -101,17 +106,33 @@ def _only_chunks_follow(
     return True
 
 
-def _byte_rate(file: BinaryIO, body: int) -> int:
+def _is_pcm(file: BinaryIO, body: int, size: int) -> bool:
+    """Whether the "fmt " chunk of ``size`` bytes at ``body`` describes PCM."""
+    file.seek(body)
+    tag = file.read(FORMAT_TAG.size)
+    if tag == FORMAT_TAG.pack(PCM_FORMAT):
+        return True
+    if tag != FORMAT_TAG.pack(EXTENSIBLE_FORMAT) or size < EXTENSIBLE_FMT_BYTES:
+        return False
+    file.seek(body + SUBFORMAT_OFFSET)
+    return file.read(len(PCM_SUBFORMAT)) == PCM_SUBFORMAT
+
+
+def _byte_rate(file: BinaryIO, body: int, size: int) -> int:
     """The byte rate the "fmt " chunk at ``body`` gives, or 0 if it gives none.
 
     A byte rate left at 0 is derived from the sample rate and the block align.
+    For PCM a stated rate below the derived one is not believed either: it would
+    overstate how long the claimed audio is.
     """
+    is_pcm = _is_pcm(file, body, size)
     file.seek(body + RATE_FIELDS_OFFSET)
     fields = file.read(RATE_FIELDS.size)
     if len(fields) < RATE_FIELDS.size:
         return 0
     sample_rate, byte_rate, block_align = RATE_FIELDS.unpack(fields)
-    return byte_rate or sample_rate * block_align
+    derived = sample_rate * block_align
+    return max(byte_rate, derived) if is_pcm else byte_rate or derived
 
 
 def _inspect(
@@ -125,7 +146,7 @@ def _inspect(
         name, size = chunk
         body = position + CHUNK_HEADER.size
         if name == b"fmt ":
-            byte_rate = _byte_rate(file, body)
+            byte_rate = _byte_rate(file, body, size)
         elif name == b"data":
             byte_rate = byte_rate or unstated_byte_rate
             if byte_rate == 0:

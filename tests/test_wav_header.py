@@ -244,3 +244,89 @@ def test_a_byte_rate_that_cannot_be_derived_leaves_the_header_unchecked(
     zero_fields(path, BYTE_RATE_FIELD, other)
 
     assert find_header_problem(path) is None
+
+
+def state_byte_rate(path, byte_rate):
+    """Overwrite the byte rate the header gives."""
+    offset, size = BYTE_RATE_FIELD
+    content = bytearray(path.read_bytes())
+    content[offset : offset + size] = struct.pack("<I", byte_rate)
+    path.write_bytes(bytes(content))
+    return path
+
+
+def test_understated_byte_rate_does_not_hide_a_dependence_on_unclaimed_bytes(
+    tmp_path, capsys
+):
+    # The claimed 50 s alone give no candidate: the quiet touches their end.
+    path = write_wav(tmp_path / "a.wav", [programme(40), quiet(10), programme(40)])
+    claim_data_size(path, 50 * BYTES_PER_SECOND)
+    state_byte_rate(path, BYTES_PER_SECOND // 2)
+
+    payload = report(capsys, path)
+
+    (candidate,) = payload["candidates"]
+    assert candidate["depends_on_unclaimed_bytes"] is True
+    assert payload["warnings"][0].startswith("the WAV header claims 50.00 s")
+
+
+def stale_wav(path, format_tag, byte_rate, extension=b""):
+    """2 s claimed of 5 s held, as 16-bit stereo with the given "fmt " chunk."""
+    fmt = struct.pack("<HHIIHH", format_tag, 2, RATE, byte_rate, 4, 16) + extension
+    claimed, held = 2 * BYTES_PER_SECOND, 5 * BYTES_PER_SECOND
+    data = b"data" + struct.pack("<I", claimed) + b"\x01" * held
+    content = b"WAVE" + chunk(b"fmt ", fmt) + data
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(content)) + content)
+    return path
+
+
+def extensible(subformat):
+    """What follows the 16 common bytes of an extensible "fmt " chunk."""
+    guid_tail = bytes.fromhex("000000001000800000aa00389b71")
+    guid = struct.pack("<H", subformat) + guid_tail
+    return struct.pack("<HHI", 22, 16, 3) + guid
+
+
+PCM, FLOAT, EXTENSIBLE = 1, 3, 0xFFFE
+
+
+@pytest.mark.parametrize(
+    "format_tag, extension",
+    [(PCM, b""), (EXTENSIBLE, extensible(PCM))],
+    ids=["pcm", "extensible-pcm"],
+)
+@pytest.mark.parametrize(
+    "stated, rate_used",
+    [
+        (BYTES_PER_SECOND // 2, BYTES_PER_SECOND),
+        (0, BYTES_PER_SECOND),
+        (BYTES_PER_SECOND, BYTES_PER_SECOND),
+        (BYTES_PER_SECOND * 2, BYTES_PER_SECOND * 2),
+    ],
+    ids=["low", "zero", "true", "high"],
+)
+def test_pcm_lengths_never_use_less_than_the_frame_layout_rate(
+    tmp_path, format_tag, extension, stated, rate_used
+):
+    path = stale_wav(tmp_path / "a.wav", format_tag, stated, extension)
+    claimed, held = 2 * BYTES_PER_SECOND, 5 * BYTES_PER_SECOND
+
+    assert find_stale_header(path) == StaleHeader(
+        claimed / rate_used, held / rate_used, held - claimed
+    )
+
+
+@pytest.mark.parametrize(
+    "format_tag, extension",
+    [
+        (FLOAT, b""),
+        (EXTENSIBLE, extensible(FLOAT)),
+        (EXTENSIBLE, b""),  # too short to say what it holds
+    ],
+    ids=["float", "extensible-float", "short-extensible"],
+)
+def test_other_formats_keep_the_stated_byte_rate(tmp_path, format_tag, extension):
+    stated = BYTES_PER_SECOND // 2
+    path = stale_wav(tmp_path / "a.wav", format_tag, stated, extension)
+
+    assert find_stale_header(path).claimed_seconds == 4

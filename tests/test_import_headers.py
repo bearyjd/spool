@@ -96,6 +96,15 @@ def test_a_whole_file_stating_no_byte_rate_is_imported(tape, source, zeroed):
     assert_imported(tape, source)
 
 
+def test_a_whole_file_understating_its_byte_rate_is_imported(tape, source):
+    content = bytearray(wav_bytes())
+    offset, size = BYTE_RATE_FIELD
+    content[offset : offset + size] = (1000).to_bytes(size, "little")
+    source.write_bytes(bytes(content))
+
+    assert_imported(tape, source)
+
+
 def test_a_file_stating_no_sample_rate_is_refused(tape, source):
     source.write_bytes(wav_bytes())
     zero_fields(source, SAMPLE_RATE_FIELD, BYTE_RATE_FIELD)
