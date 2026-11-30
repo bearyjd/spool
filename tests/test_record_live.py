@@ -147,8 +147,7 @@ def test_a_take_folder_that_cannot_be_locked_refuses_to_record(
     assert rig.record() == 1
     assert "take folder cannot be locked" in rig.said()
     assert len(rig.player.streams) == 2  # the take's stream was never opened
-    folder = rig.tape / "takes" / "01"
-    assert list(folder.iterdir()) == []  # no record, so nothing claims a take
+    assert list((rig.tape / "takes").iterdir()) == []  # no take number is used up
     RecordingLock.acquire(rig.library).release()
 
 

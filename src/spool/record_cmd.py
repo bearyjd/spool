@@ -361,6 +361,18 @@ def _override(
     return _Level(identity, gain_db, result, overridden=True)
 
 
+def _hold_new_take(lock: RecordingLock, take_dir: Path) -> None:
+    """Lock a take folder just made; if that fails, give its number back."""
+    try:
+        lock.hold(take_dir)
+    except BaseException:
+        try:
+            take_dir.rmdir()  # only ever an empty folder
+        except OSError as error:
+            logger.warning("the empty take folder was left behind: %s", error)
+        raise
+
+
 def _create_take(
     session: _Session, lock: RecordingLock, folder: Path, tape: str, level: _Level
 ) -> _Take:
@@ -370,7 +382,7 @@ def _create_take(
     logs.mkdir(exist_ok=True)  # before the take: without its log none is made
     lock.describe(tape, number)  # before the folder exists, so it is seen as live
     take_dir = create_take_dir(folder, number)
-    lock.hold(take_dir)  # before the record exists, so no one recovers the take
+    _hold_new_take(lock, take_dir)  # before the record, so no one recovers it
     record = TakeRecord(
         number,
         "recorded",
