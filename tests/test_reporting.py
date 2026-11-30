@@ -3,14 +3,16 @@
 import dataclasses
 import json
 import re
+import warnings
 
 import pytest
 from synth import blocks, programme, quiet, write_wav
 from test_wav_header import claim_data_size
 
-from spool.sides import main, propose
+from spool.sides import analyse, detect_sides, main, propose
 
 POINTS = re.compile(r"^([+-]\d\.\d\d) \S")
+ADDRESS = re.compile(r"0x[0-9a-f]+")  # ffmpeg's log prefixes differ on every run
 
 
 @pytest.fixture
@@ -71,17 +73,42 @@ def test_each_reason_shows_its_signed_points(switch, minutes):
     assert candidate.reasons[0].startswith("+0.30 ")
 
 
-def test_a_penalty_shows_a_minus_sign(switch):
-    candidate = propose(switch, tape_minutes=60)[0]
+def test_a_penalty_shows_a_minus_sign():
+    # Two switches 68 s apart: neither fits a 30 minute side.
+    envelope = blocks(programme(60), quiet(8), programme(60), quiet(8), programme(60))
+
+    candidate = propose(envelope, tape_minutes=60)[0]
 
     assert any(reason.startswith("-0.15 ") for reason in candidate.reasons)
 
 
 def test_analysis_result_is_immutable(tmp_path):
-    from spool.sides import analyse
-
     result = analyse(write_wav(tmp_path / "a.wav", [programme(40), quiet(8), programme(40)]))
 
     hash(result)  # fails if any collection inside is mutable
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.analysed_seconds = 0.0
+
+
+def without_addresses(messages):
+    return [ADDRESS.sub("", message) for message in messages]
+
+
+def test_detect_sides_passes_every_warning_on_to_its_caller(damaged):
+    expected = analyse(damaged).warnings
+
+    with pytest.warns(UserWarning) as caught:
+        detect_sides(damaged)
+
+    assert len(expected) == 2
+    issued = [str(warning.message) for warning in caught]
+    assert without_addresses(issued) == without_addresses(expected)
+    assert {warning.filename for warning in caught} == {__file__}
+
+
+def test_detect_sides_is_silent_about_a_sound_file(tmp_path):
+    path = write_wav(tmp_path / "a.wav", [programme(40), quiet(8), programme(40)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(detect_sides(path)) == 1

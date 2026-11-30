@@ -32,11 +32,35 @@ Three tapes on one player, levels after a roughly 20 Hz high-pass.
   roughly every 6 s. This must not read as a series of switches.
 
 ## Input
-The input must be a WAV file; the format is never guessed. If the header claims
-less audio than the file holds (a capture cut short or still being written), the
-whole file is analysed and a warning says so. Extra chunks after the audio are
-not read as audio. Errors ffmpeg reports while still succeeding become warnings.
-The report gives the analysed duration, to the nearest 0.25 s block.
+The input must be a WAV file; the format is never guessed.
+
+If bytes follow the claimed audio and they are not accounted for (below), the
+header may be stale (a capture cut short or still being written). The whole file
+is then analysed, and a warning gives the claimed length and the number of bytes
+after it, and says they may not be audio: they could as well be a damaged
+trailer. The RIFF size is not trusted to decide this, since a header updated now
+and then during capture can agree with itself and still be stale. A candidate is
+marked (`depends_on_unclaimed_bytes`, and a +0.00 reason) when analysing only
+the whole blocks inside the claimed length would not give exactly the same
+candidate. The mark does not change its score or rank.
+
+These are accounted for, and are not read as audio: whole chunks; at most 4096
+zero bytes of padding; a final 128-byte block starting `TAG`; and fewer than 8
+spare bytes. Padding and the `TAG` block may follow whole chunks, and the block
+may follow padding. A longer run of zeros could be silent audio, so it counts as
+unaccounted. A header claiming no audio was never finished, so neither padding
+nor a tag is allowed for it.
+
+If the header claims more than the file
+holds, what is there is analysed and a warning gives both lengths and says the
+capture may be cut off or unfinalised, so a partial analysis is not presented as
+complete. A whole file whose header holds a placeholder length gets the same
+warning.
+
+Errors ffmpeg reports while still succeeding become warnings. The report gives
+the analysed duration, to the nearest 0.25 s block. The command prints the
+warnings and `analyse` returns them; `detect_sides`, which returns only the
+candidates, issues each as a Python warning.
 
 ## Method
 ffmpeg high-passes at 20 Hz and reports RMS and peak per channel for each
@@ -71,13 +95,27 @@ the points it added or took away.
 | More than 25 % of the gap above the quiet level | -0.10 |
 | Timing, only with `--tape-minutes` | -0.15 to +0.20 |
 
-**Timing.** One side is N/2 minutes, with N from 1 to 600. Time is counted from
-the first sustained programme, because recording starts before play is pressed:
-the first programme with 10 s of programme in the 30 s starting there, passing
-over any run under 3 s that is followed by 2 s of quiet. The report prints that
-time. A gap fits fully if it starts between 0.98 and 1.09 times 1, 2, 3 or 4
-sides. The fit falls to zero over a further 5 % of one side. Timing changes the
-ranking and never removes a proposal.
+**Timing.** One side is N/2 minutes, with N from 1 to 600. The capture may start
+anywhere on the tape, with the player looping through both sides, so each
+candidate gap is judged by its distance to a reference:
+
+- the first sustained programme, only if it is before the gap, measured to the
+  gap's start. It is the first programme with 10 s of programme in the 30 s
+  starting there, passing over any run under 3 s that is followed by 2 s of
+  quiet. This is the useful reference when recording starts at the beginning of
+  a side, just before play is pressed. The report prints that time.
+- every other candidate gap, earlier or later, measured between the two gap
+  starts.
+
+A distance fits fully if it is between 0.98 and 1.09 times 1, 2, 3 or 4 sides.
+The fit falls to zero over a further 5 % of one side. The candidate takes its
+best fit over all references; on equal fit the programme start is preferred,
+then the earliest other gap. The reason names the reference used. With at least
+one other candidate gap, the points run from -0.15 (no fit) to +0.20 (full fit).
+With none, spacing cannot be compared and the capture's starting point on the
+tape is unknown, so timing may add points but never takes any away; when it adds
+nothing, a +0.00 reason says there is no other switch to compare with. Timing
+changes the ranking and never removes a proposal.
 
 ## Cuts
 Both sides keep the whole gap: the previous side is suggested to end where the
@@ -109,8 +147,19 @@ quiet is preferred to lost audio.
 - A noise of 3 s or more before play can become the timing start if programme
   follows within its 30 s window.
 - Quiet programme or loud hiss around -45 dB defeats the fixed threshold.
-- Timing assumes the capture starts at the beginning of a side.
+- Ordinary quiet passages can be spaced like sides by chance and earn timing
+  points, more so with many candidates: one fitting reference is enough, and
+  every candidate gap is a reference, true switch or not.
+- A capture with a single switch gets no timing help from spacing: only a fit to
+  the programme start, or a chance fit to a false gap, adds points. Alone it is
+  never penalised, but beside false gaps that it does not fit it is.
+- In a capture starting mid-side, a false gap about a whole number of sides after
+  the programme start can still earn points.
 - The header check covers ordinary RIFF WAV. RF64 files are left to ffmpeg.
+- A stale header whose unclaimed part passes for chunks, padding, a tag or spare
+  bytes is taken as sound, and that part is not analysed.
+- Damaged trailing data can be analysed as audio, and so produce a candidate. It
+  is marked, not removed.
 
 ## Candidate next step
 Detect a lasting change in left/right balance without a gap, to find the
