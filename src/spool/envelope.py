@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from spool.wav import StaleHeader, find_stale_header
+from spool.wav import (
+    HeaderProblem,
+    OverclaimingHeader,
+    StaleHeader,
+    find_header_problem,
+    states_no_frame_size,
+)
 
 FFMPEG = "ffmpeg"
 SAMPLE_RATE = 48_000
@@ -23,6 +29,10 @@ BLOCK_FRAMES = int(SAMPLE_RATE * BLOCK_SECONDS)
 HIGHPASS_HZ = 20  # removes the DC offset some capture devices add
 FLOOR_DB = -120.0  # stands in for digital silence (-inf) and undefined levels
 ERROR_TAIL_CHARS = 500
+UNCHECKABLE_HEADER = (
+    "the WAV header gives no byte rate or block align; the audio length it claims "
+    "cannot be checked, and audio may be left out of the analysis"
+)
 
 _FILTERS = ",".join(
     (
@@ -118,11 +128,25 @@ def _command(executable: str, path: Path, ignore_length: bool) -> list[str]:
     ]
 
 
-def _check_header(path: Path) -> StaleHeader | None:
+def _check_header(path: Path) -> tuple[HeaderProblem | None, bool]:
+    """How the header disagrees with the file, and whether it cannot be checked."""
     try:
-        return find_stale_header(path)
+        return find_header_problem(path), states_no_frame_size(path)
     except OSError as error:
         raise UnreadableAudioError(f"could not read audio from {path}: {error}") from error
+
+
+def _header_warning(problem: HeaderProblem) -> str:
+    claimed = f"the WAV header claims {problem.claimed_seconds:.2f} s"
+    if isinstance(problem, OverclaimingHeader):
+        return (
+            f"{claimed}, file holds {problem.held_seconds:.2f} s; "
+            "the capture may be cut off or unfinalised"
+        )
+    return (
+        f"{claimed} of audio; {problem.unclaimed_bytes} bytes after the claimed "
+        "audio are not whole chunks; analysed as audio and may not be audio"
+    )
 
 
 def _tail(errors: IO[bytes]) -> str:
@@ -131,27 +155,32 @@ def _tail(errors: IO[bytes]) -> str:
 
 
 def iter_blocks(
-    path: Path, warn: Callable[[str], object] = warnings.warn
+    path: Path,
+    warn: Callable[[str], object] = warnings.warn,
+    on_stale: Callable[[StaleHeader], object] | None = None,
 ) -> Iterator[Block]:
     """Stream the level envelope of the first audio stream in ``path``.
 
-    Problems that leave a usable but doubtful result are passed to ``warn``.
+    Problems that leave a usable but doubtful result are passed to ``warn``. A
+    header that claims too little is also passed to ``on_stale``, before the
+    first block, so a caller can tell which blocks lie past its claim.
     """
     if not path.is_file():
         raise MissingFileError(f"no such file: {path}")
     executable = shutil.which(FFMPEG)
     if executable is None:
         raise MissingFfmpegError(f"{FFMPEG} was not found; install it and try again")
-    stale = _check_header(path)
-    if stale is not None:
-        warn(
-            f"the WAV header claims {stale.claimed_seconds:.2f} s of audio but the "
-            f"file holds {stale.held_seconds:.2f} s; analysing the whole file"
-        )
+    problem, uncheckable = _check_header(path)
+    if problem is not None:
+        warn(_header_warning(problem))
+    if uncheckable:
+        warn(UNCHECKABLE_HEADER)
+    if on_stale is not None and isinstance(problem, StaleHeader):
+        on_stale(problem)
     # stderr goes to a file: an unread pipe could fill up and stall ffmpeg.
     with tempfile.TemporaryFile() as errors:
         with subprocess.Popen(
-            _command(executable, path, ignore_length=stale is not None),
+            _command(executable, path, ignore_length=isinstance(problem, StaleHeader)),
             stdout=subprocess.PIPE,
             stderr=errors,
             text=True,

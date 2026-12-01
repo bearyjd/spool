@@ -9,14 +9,16 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from warnings import warn
 
 from spool.envelope import BLOCK_SECONDS, Block, SideDetectorError, iter_blocks
 from spool.scoring import (
     BALANCE_CONTEXT_SECONDS,
     TAPE_MINUTES_RANGE,
     Evidence,
+    Timing,
     balance_change,
     count_transients,
     format_time,
@@ -33,8 +35,12 @@ from spool.timeline import (
     find_gaps,
     programme_start,
 )
+from spool.wav import StaleHeader
 
 ERROR_EXIT = 2
+UNCLAIMED_REASON = (
+    "+0.00 depends on bytes after the claimed audio, which may not be audio"
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +57,8 @@ class Candidate:
     timing_fit: float | None
     score: float
     reasons: tuple[str, ...]
+    # True if bytes past the header's claimed audio decided any of the above.
+    depends_on_unclaimed_bytes: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,19 +66,27 @@ class Analysis:
     """Everything found in one capture. Times are seconds from its start."""
 
     analysed_seconds: float
-    programme_start: float | None  # side timing is counted from here
+    programme_start: float | None  # one of the references for side timing
     warnings: tuple[str, ...]
     candidates: tuple[Candidate, ...]
 
 
-def _evidence(
-    timeline: Timeline, gap: Span, anchor: int | None, tape_minutes: float | None
-) -> Evidence:
+def _timing(
+    gap: Span, gaps: Sequence[Span], anchor: int | None, tape_minutes: float | None
+) -> Timing | None:
+    if tape_minutes is None:
+        return None
+    return timing_evidence(
+        gap.start * BLOCK_SECONDS,
+        None if anchor is None else anchor * BLOCK_SECONDS,
+        tuple(other.start * BLOCK_SECONDS for other in gaps if other != gap),
+        tape_minutes,
+    )
+
+
+def _evidence(timeline: Timeline, gap: Span, timing: Timing | None) -> Evidence:
     context = count_blocks(BALANCE_CONTEXT_SECONDS)
     loud = timeline.loud[gap.start : gap.end]
-    timing = None
-    if tape_minutes is not None and anchor is not None and anchor < gap.start:
-        timing = timing_evidence((gap.start - anchor) * BLOCK_SECONDS, tape_minutes)
     return Evidence(
         duration=len(gap) * BLOCK_SECONDS,
         transient_count=count_transients(timeline.blocks[gap.start : gap.end], loud),
@@ -90,6 +106,7 @@ def _candidate(gap: Span, evidence: Evidence) -> Candidate:
     start, end = gap.start * BLOCK_SECONDS, gap.end * BLOCK_SECONDS
     confidence, reasons = score(evidence)
     change = evidence.balance_change_db
+    fit = None if evidence.timing is None else evidence.timing.fit
     return Candidate(
         gap_start=start,
         gap_end=end,
@@ -99,7 +116,7 @@ def _candidate(gap: Span, evidence: Evidence) -> Candidate:
         duration=evidence.duration,
         transient_count=evidence.transient_count,
         balance_change_db=None if change is None else round(change, 1),
-        timing_fit=None if evidence.timing is None else round(evidence.timing.fit, 3),
+        timing_fit=None if fit is None else round(fit, 3),
         score=confidence,
         reasons=reasons,
     )
@@ -110,9 +127,12 @@ def _analyse_blocks(
 ) -> Analysis:
     timeline = build_timeline(blocks)
     anchor = programme_start(timeline)
+    gaps = find_gaps(timeline)
     candidates = (
-        _candidate(gap, _evidence(timeline, gap, anchor, tape_minutes))
-        for gap in find_gaps(timeline)
+        _candidate(
+            gap, _evidence(timeline, gap, _timing(gap, gaps, anchor, tape_minutes))
+        )
+        for gap in gaps
     )
     return Analysis(
         analysed_seconds=len(blocks) * BLOCK_SECONDS,
@@ -120,6 +140,26 @@ def _analyse_blocks(
         warnings=warnings,
         candidates=tuple(sorted(candidates, key=lambda c: (-c.score, c.gap_start))),
     )
+
+
+def _mark_unclaimed(
+    analysis: Analysis,
+    claimed: tuple[Block, ...],
+    tape_minutes: float | None,
+) -> Analysis:
+    """Mark the candidates that the claimed audio alone does not give as they are."""
+    supported = _analyse_blocks(claimed, tape_minutes, ()).candidates
+    candidates = tuple(
+        candidate
+        if candidate in supported
+        else replace(
+            candidate,
+            reasons=(*candidate.reasons, UNCLAIMED_REASON),
+            depends_on_unclaimed_bytes=True,
+        )
+        for candidate in analysis.candidates
+    )
+    return replace(analysis, candidates=candidates)
 
 
 def propose(
@@ -134,15 +174,28 @@ def analyse(path: str | Path, tape_minutes: float | None = None) -> Analysis:
     """Read a WAV capture and report on it. The file is not changed."""
     validate_tape_minutes(tape_minutes)
     warnings: list[str] = []
-    blocks = tuple(iter_blocks(Path(path), warnings.append))
-    return _analyse_blocks(blocks, tape_minutes, tuple(warnings))
+    stale: list[StaleHeader] = []
+    blocks = tuple(iter_blocks(Path(path), warnings.append, stale.append))
+    analysis = _analyse_blocks(blocks, tape_minutes, tuple(warnings))
+    if not stale:
+        return analysis
+    # Only whole blocks inside the claim are free of the bytes after it.
+    claimed = blocks[: int(stale[0].claimed_seconds / BLOCK_SECONDS)]
+    return _mark_unclaimed(analysis, claimed, tape_minutes)
 
 
 def detect_sides(
     path: str | Path, tape_minutes: float | None = None
 ) -> tuple[Candidate, ...]:
-    """Propose the side switches in a WAV capture."""
-    return analyse(path, tape_minutes).candidates
+    """Propose the side switches in a WAV capture.
+
+    Doubts about the result are issued as Python warnings; ``analyse`` returns
+    them instead.
+    """
+    analysis = analyse(path, tape_minutes)
+    for message in analysis.warnings:
+        warn(message, stacklevel=2)
+    return analysis.candidates
 
 
 def _describe(rank: int, candidate: Candidate) -> str:
@@ -158,13 +211,18 @@ def _describe(rank: int, candidate: Candidate) -> str:
     return "\n".join(lines)
 
 
-def _report(analysis: Analysis, as_json: bool) -> str:
+def _report(analysis: Analysis, as_json: bool, timed: bool) -> str:
     if as_json:
         return json.dumps(asdict(analysis), indent=2)
     anchor = analysis.programme_start
+    basis = (
+        "Timing uses the spacing between switches and the time since"
+        if timed
+        else "Timing is counted from"
+    )
     header = [
         f"Analysed {format_time(analysis.analysed_seconds)} of audio.",
-        "Timing is counted from the first sustained programme: "
+        f"{basis} the first sustained programme: "
         + ("none found" if anchor is None else format_time(anchor)),
     ]
     proposals = [
@@ -214,7 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return ERROR_EXIT
     for warning in analysis.warnings:
         print(f"warning: {warning}", file=sys.stderr)
-    print(_report(analysis, options.json))
+    print(_report(analysis, options.json, options.tape_minutes is not None))
     return 0
 
 

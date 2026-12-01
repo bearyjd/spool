@@ -2,15 +2,18 @@
 name = "spool"
 version = "0.1.0"
 description = "Cassette digitising tools"
-requires-python = ">=3.11"
-dependencies = []
+requires-python = ">=3.12"
+dependencies = ["numpy", "scipy", "tomli-w"]
+
+[project.scripts]
+spool = "spool.cli:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "ruff", "pytest-cov"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
